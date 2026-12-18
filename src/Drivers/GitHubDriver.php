@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Usamamuneerchaudhary\Slipway\Drivers;
 
 use InvalidArgumentException;
+use Usamamuneerchaudhary\Slipway\Model\CacheDef;
 use Usamamuneerchaudhary\Slipway\Model\Feature;
 use Usamamuneerchaudhary\Slipway\Model\Job;
 use Usamamuneerchaudhary\Slipway\Model\Pipeline;
@@ -37,6 +38,26 @@ final class GitHubDriver extends AbstractDriver
         'actions/upload-artifact' => 'v7',
         'actions/download-artifact' => 'v8',
         'shivammathur/setup-php' => 'v2',
+    ];
+
+    /**
+     * Expressions that are safe to hand to a shell: values GitHub or the repository's admins set,
+     * never the author of a pull request. They are moved into `env` and read as $SLIPWAY_<NAME>.
+     */
+    private const array SAFE_EXPRESSIONS = [
+        '/^matrix\.[A-Za-z0-9_-]+$/D',
+        '/^strategy\.(job-index|job-total)$/D',
+        '/^github\.(sha|run_id|run_number|run_attempt|workflow|job|event_name|repository|repository_id|repository_owner|server_url|api_url|graphql_url|ref_type|retention_days)$/D',
+        '/^runner\.(os|arch|temp|tool_cache)$/D',
+        '/^vars\.[A-Za-z_][A-Za-z0-9_]*$/D',
+    ];
+
+    /** Expressions whose value the author of a pull request (or of an issue, comment, branch) controls. */
+    private const array UNTRUSTED_EXPRESSIONS = [
+        '/^github\.event(\.|$)/',
+        '/^github\.head_ref$/D',
+        '/^inputs\./',
+        '/^github\.event_path$/D',
     ];
 
     /** @var array<string,string> */
@@ -505,7 +526,7 @@ final class GitHubDriver extends AbstractDriver
             ];
         }
 
-        $this->assertNoExpressions($step);
+        [$run, $expressionEnv] = $this->moveExpressions($step);
 
         $out = ['name' => $step->name];
 
@@ -515,7 +536,7 @@ final class GitHubDriver extends AbstractDriver
             $out['if'] = 'always()';
         }
 
-        $env = $step->env;
+        $env = array_merge($step->env, $expressionEnv);
         foreach ($step->secrets as $secret) {
             $env[$secret] = '${{ secrets.' . $secret . ' }}';
         }
@@ -523,9 +544,71 @@ final class GitHubDriver extends AbstractDriver
             $out['env'] = $env;
         }
 
-        $out['run'] = rtrim((string) $step->run, "\n") . "\n";
+        $out['run'] = rtrim($run, "\n") . "\n";
 
         return $out;
+    }
+
+    /**
+     * GitHub pastes `${{ }}` values into the script before the shell runs it, so a value an attacker
+     * controls becomes shell code. Safe values (matrix.*, github.sha, ...) are moved into `env` and read
+     * as $SLIPWAY_<NAME>; secrets and untrusted values are rejected with what to do instead.
+     *
+     * @return array{0:string,1:array<string,string>} The command and the env it now needs.
+     * @throws RenderException
+     */
+    private function moveExpressions(Step $step): array
+    {
+        $run = (string) $step->run;
+        if (! str_contains($run, '${{')) {
+            return [$run, []];
+        }
+
+        $env = [];
+        $errors = [];
+        $run = (string) preg_replace_callback('/\$\{\{\s*(.*?)\s*\}\}/s', function (array $m) use ($step, &$env, &$errors): string {
+            $expression = $m[1];
+
+            if (preg_match('/^secrets\.([A-Za-z_][A-Za-z0-9_]*)$/D', $expression, $secret) === 1) {
+                $errors[] = "Step [{$step->name}] reads a secret through the expression \"\${{ {$expression} }}\". Add '{$secret[1]}' to the step's \"secrets\" and read it as \${$secret[1]}.";
+
+                return $m[0];
+            }
+
+            foreach (self::UNTRUSTED_EXPRESSIONS as $pattern) {
+                if (preg_match($pattern, $expression) === 1) {
+                    $errors[] = "Step [{$step->name}] uses the expression \"\${{ {$expression} }}\" in its command. Whoever opens a pull request can set that value, and GitHub would paste it into the script (script injection). "
+                        . "Put it in the stage \"env\", e.g. 'env' => ['VALUE' => '\${{ {$expression} }}'], and read \"\$VALUE\" (quoted) in the command.";
+
+                    return $m[0];
+                }
+            }
+
+            foreach (self::SAFE_EXPRESSIONS as $pattern) {
+                if (preg_match($pattern, $expression) === 1) {
+                    $name = 'SLIPWAY_' . strtoupper(trim((string) preg_replace('/[^A-Za-z0-9]+/', '_', $expression), '_'));
+                    $env[$name] = '${{ ' . $expression . ' }}';
+
+                    return '${' . $name . '}';
+                }
+            }
+
+            $errors[] = "Step [{$step->name}] uses the expression \"\${{ {$expression} }}\" in its command. Set it as a job variable in the stage \"env\" "
+                . "(e.g. 'env' => ['VALUE' => '\${{ {$expression} }}']) and read \$VALUE instead. Only matrix.*, strategy.*, vars.* and fixed github.* values such as github.sha and github.run_id are moved there automatically.";
+
+            return $m[0];
+        }, $run);
+
+        if ($errors !== []) {
+            throw new RenderException($errors);
+        }
+
+        return [$run, $env];
+    }
+
+    private function cacheLabel(CacheDef $cache): string
+    {
+        return str_starts_with($cache->name, 'path-') ? implode(', ', $cache->paths) : $cache->name . ' results';
     }
 
     private function action(string $name): string
