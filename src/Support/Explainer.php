@@ -42,11 +42,19 @@ final class Explainer
 
             foreach ($jobs as $job) {
                 $out[] = '  * ' . $job->name . self::runtime($job) . self::gate($job);
+                if ($job->gate) {
+                    $out[] = '      fails if any of ' . count($job->needs) . ' jobs failed or was cancelled; require only this check in branch protection';
+                    continue;
+                }
                 foreach ($job->steps as $step) {
                     $out[] = '      - ' . $step->name;
                 }
+                $caches = array_map(static fn ($c): string => $c->isPerCommit() ? implode(', ', $c->paths) : $c->name, $job->caches);
+                $caches !== [] && $out[] = '      caches: ' . implode('; ', $caches);
             }
         }
+
+        $out = array_merge($out, self::coverage($p->jobs));
 
         if ($p->environments !== []) {
             $out[] = '';

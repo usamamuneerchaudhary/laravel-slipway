@@ -195,7 +195,7 @@ final class LocalPipelineScript
         $out = [];
         foreach ($pipeline->stages() as $stage => $jobs) {
             foreach ($jobs as $job) {
-                if (! $includeDeploy && $job->environment !== null) {
+                if ($job->gate || (! $includeDeploy && $job->environment !== null)) {
                     continue;
                 }
                 $out[$stage][] = $job;

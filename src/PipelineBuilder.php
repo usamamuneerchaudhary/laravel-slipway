@@ -96,6 +96,12 @@ final class PipelineBuilder
             $previous = array_map(static fn (Job $j): string => $j->id, $stageJobs);
         }
 
+        if (isset($config['gate']) && $jobs !== []) {
+            $jobs[] = $this->gateJob($config['gate'], $jobs, $config, $enabled);
+        }
+
+        $this->crossDriverWarnings($jobs, $config);
+
         $environments = [];
         $deployJobs = [];
 

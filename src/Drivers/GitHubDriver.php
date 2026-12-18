@@ -369,11 +369,15 @@ final class GitHubDriver extends AbstractDriver
         }
 
         $condition = $this->condition($job, $pipeline);
-        if ($condition !== null) {
+        if ($job->gate) {
+            // always(): the gate must report a failure when a job it needs failed or was cancelled.
+            // A skipped required check counts as passing, so the gate must never be skipped.
+            $out['if'] = $condition === null ? 'always()' : "always() && ({$condition})";
+        } elseif ($condition !== null) {
             $out['if'] = $condition;
         }
 
-        $out['runs-on'] = $runner;
+        $out['runs-on'] = $job->runner['github'] ?? $runner;
         $out['timeout-minutes'] = $job->timeoutMinutes;
 
         if ($job->environment !== null) {
@@ -458,13 +462,35 @@ final class GitHubDriver extends AbstractDriver
     {
         $steps = [];
         $phpRef = $job->isMatrix() ? '${{ matrix.php }}' : ($job->phpVersions[0] ?? '');
-        $needsCheckout = ! $job->consumesArtifact;
+        $needsCheckout = ! $job->consumesArtifact && ! $job->gate;
+
+        if ($job->gate) {
+            $steps[] = [
+                'name' => 'Check the result of every job',
+                'env' => ['SLIPWAY_RESULTS' => "\${{ join(needs.*.result, ' ') }}"],
+                'run' => <<<'SH'
+echo "Job results: $SLIPWAY_RESULTS"
+for result in $SLIPWAY_RESULTS; do
+  case "$result" in
+    failure|cancelled)
+      echo "At least one job failed or was cancelled." >&2
+      exit 1
+      ;;
+  esac
+done
+
+SH,
+            ];
+        }
 
         if ($needsCheckout) {
+            $with = ['persist-credentials' => false];
+            // Diff-only steps compare against the pull request's target branch, which a shallow clone lacks.
+            $job->fullHistory && $with['fetch-depth'] = 0;
             $steps[] = [
                 'name' => 'Check out code',
                 'uses' => $this->action('actions/checkout'),
-                'with' => ['persist-credentials' => false],
+                'with' => $with,
             ];
         }
 

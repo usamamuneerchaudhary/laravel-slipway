@@ -242,8 +242,18 @@ final class GitLabDriver extends AbstractDriver
             $out['resource_group'] = $job->environment; // one deploy per environment at a time
         }
 
-        if ($job->consumesArtifact) {
-            $out['variables']['GIT_STRATEGY'] = 'none'; // deploy the artifact, not a fresh checkout
+        if ($job->consumesArtifact || $job->gate) {
+            $out['variables']['GIT_STRATEGY'] = 'none'; // deploy the artifact (or just report), not a fresh checkout
+        }
+
+        if ($job->isSharded()) {
+            $out['variables']['SLIPWAY_SHARD_TOTAL'] = (string) $job->shards;
+        }
+
+        if ($job->fullHistory) {
+            // Diff-only steps compare against the merge request's target branch.
+            $out['variables']['GIT_DEPTH'] = '0';
+            $out['variables']['SLIPWAY_BASE_REF'] = '$CI_MERGE_REQUEST_TARGET_BRANCH_NAME';
         }
 
         $env = $this->jobEnv($job, static fn (Service $s): string => $s->name);
