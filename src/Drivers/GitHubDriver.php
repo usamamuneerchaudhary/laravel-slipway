@@ -431,9 +431,14 @@ final class GitHubDriver extends AbstractDriver
             $def['ports'] = array_map(static fn (int $p): string => "{$p}:{$p}", $service->ports);
         }
 
+        $flags = [];
         if ($service->healthCmd !== null) {
-            $def['options'] = '--health-cmd="' . $service->healthCmd . '" --health-interval=10s --health-timeout=5s --health-retries=10';
+            $flags[] = '--health-cmd="' . $service->healthCmd . '" --health-interval=10s --health-timeout=5s --health-retries=10';
         }
+        if ($service->tmpfs && $service->dataDir !== null) {
+            $flags[] = '--tmpfs ' . $service->dataDir;
+        }
+        $flags !== [] && $def['options'] = implode(' ', $flags);
 
         return $def;
     }

@@ -619,8 +619,10 @@ SH;
             $envFlags .= ' -e ' . Shell::quote($key . '=' . $value);
         }
 
+        $tmpfs = $service->tmpfs && $service->dataDir !== null ? ' --tmpfs ' . Shell::quote($service->dataDir) : '';
+
         return 'echo "Starting ' . $service->name . ' (' . $image . ')..."' . "\n"
-            . 'docker run -d --name ' . $name . ' ' . $network . $envFlags . ' ' . Shell::quote($image) . ' >/dev/null';
+            . 'docker run -d --name ' . $name . ' ' . $network . $envFlags . $tmpfs . ' ' . Shell::quote($image) . ' >/dev/null';
     }
 
     /**
