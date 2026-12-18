@@ -9,6 +9,7 @@ use Orchestra\Testbench\TestCase;
 use Usamamuneerchaudhary\Slipway\DriverManager;
 use Usamamuneerchaudhary\Slipway\Local\DockerDetector;
 use Usamamuneerchaudhary\Slipway\SlipwayServiceProvider;
+use Usamamuneerchaudhary\Slipway\Support\Actionlint;
 use Usamamuneerchaudhary\Slipway\Support\ActionPins;
 use Usamamuneerchaudhary\Slipway\Tests\Support\Fixture;
 
@@ -544,5 +545,66 @@ PHP);
         } finally {
             chdir($previous);
         }
+    }
+
+    public function test_compile_boxes_the_features_left_out_with_strict_off(): void
+    {
+        config(['slipway' => Fixture::minimal(['drivers' => ['bitbucket' => true]])]);
+
+        $this->artisan('slipway:compile')
+            ->expectsOutputToContain('LEFT OUT because strict => false:')
+            ->expectsOutputToContain('Bitbucket Pipelines: Cancel superseded runs')
+            ->assertExitCode(0);
+
+        $this->assertStringContainsString(
+            "# LEFT OUT: Bitbucket Pipelines cannot express these, and strict is false:\n#   - Cancel superseded runs\n",
+            (string) file_get_contents($this->app->basePath('bitbucket-pipelines.yml'))
+        );
+    }
+
+    public function test_compile_warns_when_github_check_names_change(): void
+    {
+        config(['slipway' => Fixture::minimal(['stages' => ['quality' => ['pint', 'larastan'], 'test' => ['pest']]])]);
+        $this->artisan('slipway:compile')->assertExitCode(0);
+
+        config(['slipway' => Fixture::minimal(['stages' => ['quality' => ['parallel' => true, 'steps' => ['pint', 'larastan']], 'test' => ['pest']]])]);
+        $this->artisan('slipway:compile')
+            ->expectsOutputToContain('GitHub check names changed.')
+            ->expectsOutputToContain('- Quality')
+            ->expectsOutputToContain('+ Quality: Pint')
+            ->expectsOutputToContain("Add 'gate' => 'CI passed'")
+            ->assertExitCode(0);
+    }
+
+    public function test_check_runs_actionlint_on_github_workflows_when_it_is_installed(): void
+    {
+        $calls = [];
+        $this->app->instance(Actionlint::class, new Actionlint(static function (array $args, string $stdin) use (&$calls): array {
+            $calls[] = $args;
+
+            return $args === ['-version']
+                ? ['exit' => 0, 'stdout' => '1.7.7', 'stderr' => '']
+                : ['exit' => 1, 'stdout' => ".github/workflows/slipway.yml:20:5: \"runs-on\" section is missing in job \"x\" [syntax-check]\n", 'stderr' => ''];
+        }));
+
+        config(['slipway' => Fixture::minimal()]);
+        $this->artisan('slipway:compile')->assertExitCode(0);
+
+        $this->artisan('slipway:check')
+            ->expectsOutputToContain('runs-on" section is missing')
+            ->assertExitCode(1);
+        $this->assertContains('-stdin-filename', $calls[1]);
+
+        $this->artisan('slipway:check', ['--no-actionlint' => true])->assertExitCode(0);
+    }
+
+    public function test_check_skips_actionlint_when_it_is_not_installed(): void
+    {
+        $this->app->instance(Actionlint::class, new Actionlint(static fn (array $args, string $stdin): array => ['exit' => 127, 'stdout' => '', 'stderr' => 'not found']));
+
+        config(['slipway' => Fixture::minimal()]);
+        $this->artisan('slipway:compile')->assertExitCode(0);
+
+        $this->artisan('slipway:check')->assertExitCode(0);
     }
 }
