@@ -103,8 +103,41 @@ final class Explainer
         if ($job->services !== []) {
             $bits[] = 'with ' . implode(', ', array_map(static fn ($s): string => $s->name, $job->services));
         }
+        $job->isSharded() && $bits[] = $job->shards . ' shards';
+        foreach ($job->runner as $driver => $runner) {
+            $bits[] = "{$driver} runner " . (is_array($runner) ? implode(', ', $runner) : $runner);
+        }
+        $job->fullHistory && $bits[] = 'diff-only on pull requests';
 
         return $bits === [] ? '' : ' [' . implode('; ', $bits) . ']';
+    }
+
+    /**
+     * setup-php and the container bootstrap load a coverage driver only for jobs that collect
+     * coverage. Everything else runs without one, which is noticeably faster.
+     *
+     * @param list<Job> $jobs
+     * @return list<string>
+     */
+    private static function coverage(array $jobs): array
+    {
+        $with = [];
+        $php = false;
+        foreach ($jobs as $job) {
+            if (! $job->needsPhp()) {
+                continue;
+            }
+            $php = true;
+            $job->coverage !== null && $with[] = "{$job->name} ({$job->coverage})";
+        }
+
+        if (! $php) {
+            return [];
+        }
+
+        return ['', $with === []
+            ? 'Coverage: off in every PHP job (no coverage driver is loaded, so PHP runs faster).'
+            : 'Coverage: off in every PHP job except ' . implode(', ', $with) . '.'];
     }
 
     private static function gate(Job $job): string
