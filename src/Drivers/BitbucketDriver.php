@@ -251,13 +251,14 @@ final class BitbucketDriver extends AbstractDriver
      */
     private function expand(Job $job, array &$ctx): array
     {
-        if (! $job->needsPhp()) {
-            return [$this->step($job, null, $ctx)];
-        }
+        $versions = $job->needsPhp() ? $job->phpVersions : [null];
+        $shards = $job->isSharded() ? $job->shardNumbers() : [null];
 
         $out = [];
-        foreach ($job->phpVersions as $version) {
-            $out[] = $this->step($job, $version, $ctx);
+        foreach ($versions as $version) {
+            foreach ($shards as $shard) {
+                $out[] = $this->step($job, $version, $ctx, $shard);
+            }
         }
 
         return $out;
@@ -267,17 +268,24 @@ final class BitbucketDriver extends AbstractDriver
      * @param array<string,mixed> $ctx
      * @return array<string,mixed>
      */
-    private function step(Job $job, ?string $php, array &$ctx): array
+    private function step(Job $job, ?string $php, array &$ctx, ?int $shard = null): array
     {
-        $title = $job->name . ($job->isMatrix() ? " (PHP {$php})" : '');
+        $parts = [];
+        $job->isMatrix() && $parts[] = "PHP {$php}";
+        $shard !== null && $parts[] = "{$shard}/{$job->shards}";
+        $title = $job->name . ($parts !== [] ? ' (' . implode(', ', $parts) . ')' : '');
         $step = ['name' => $title];
 
         $step['image'] = $php !== null ? str_replace('{php}', $php, $ctx['image']) : $ctx['shell_image'];
-        $ctx['size'] !== null && $step['size'] = $ctx['size'];
+        $size = $job->runner['bitbucket'] ?? $ctx['size'];
+        $size !== null && $step['size'] = is_array($size) ? $size[0] : $size;
         $step['max-time'] = $job->timeoutMinutes;
 
-        if ($job->consumesArtifact) {
+        if ($job->consumesArtifact || $job->gate) {
             $step['clone'] = ['enabled' => false];
+        } elseif ($job->fullHistory) {
+            // Diff-only steps compare against the pull request's destination branch.
+            $step['clone'] = ['depth' => 'full'];
         }
 
         if ($job->environment !== null) {
@@ -292,7 +300,13 @@ final class BitbucketDriver extends AbstractDriver
         $names = [];
         foreach ($job->caches as $cache) {
             $name = ! $this->cacheKeyedByPhp($cache->name) || $php === null ? $cache->name : $cache->name . '-php' . str_replace('.', '', $php);
-            $ctx['caches'][$name] = ['key' => ['files' => $cache->keyFiles], 'path' => $this->bareDir($cache->paths[0])];
+            if ($cache->isPerCommit()) {
+                // Result caches have no key file: Bitbucket keeps the first upload until it expires (a week).
+                $name .= '-' . $job->id;
+                $ctx['caches'][$name] = $this->bareDir($cache->paths[0]);
+            } else {
+                $ctx['caches'][$name] = ['key' => ['files' => $cache->keyFiles], 'path' => $this->bareDir($cache->paths[0])];
+            }
             $names[] = $name;
         }
         $names !== [] && $step['caches'] = $names;
@@ -319,8 +333,14 @@ final class BitbucketDriver extends AbstractDriver
         }
 
         $env = $this->jobEnv($job, static fn (Service $s): string => '127.0.0.1');
+        if ($shard !== null) {
+            $env = ['SLIPWAY_SHARD' => (string) $shard, 'SLIPWAY_SHARD_TOTAL' => (string) $job->shards] + $env;
+        }
         if ($env !== []) {
             $script[] = $this->shellExports($env);
+        }
+        if ($job->fullHistory) {
+            $script[] = 'export SLIPWAY_BASE_REF="${BITBUCKET_PR_DESTINATION_BRANCH:-}"';
         }
 
         $after = [];

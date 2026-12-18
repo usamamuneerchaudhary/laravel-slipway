@@ -255,23 +255,31 @@ SH;
         }
         $out['docker'] = $docker;
 
-        $o['resource_class'] !== null && $out['resource_class'] = $o['resource_class'];
+        $resourceClass = $job->runner['circleci'] ?? $o['resource_class'];
+        $resourceClass !== null && $out['resource_class'] = is_array($resourceClass) ? $resourceClass[0] : $resourceClass;
+        $job->isSharded() && $out['parallelism'] = $job->shards;
         $out['working_directory'] = self::WORKING_DIRECTORY;
 
         $env = $this->jobEnv($job, static fn (Service $s): string => '127.0.0.1');
+        if ($job->isSharded()) {
+            $env = ['SLIPWAY_SHARD_TOTAL' => (string) $job->shards] + $env;
+        }
         $env !== [] && $out['environment'] = $env;
 
         $steps = [];
 
         if ($job->consumesArtifact) {
             $steps[] = ['attach_workspace' => ['at' => '.']]; // deploy the build, not a fresh checkout
-        } else {
+        } elseif (! $job->gate) {
+            // The gate only reports, so it needs no code.
             $steps[] = $this->run('Install Git and SSH', $this->failFast(self::GIT_SETUP), $timeout);
             $steps[] = 'checkout';
         }
 
         foreach ($job->caches as $cache) {
-            $steps[] = ['restore_cache' => ['keys' => [$this->cacheKey($cache->name, $cache->keyFiles, $php, $hasPhp), $this->cacheKey($cache->name, [], $php, $hasPhp)]]];
+            $steps[] = ['restore_cache' => ['keys' => $cache->isPerCommit()
+                ? [$this->resultCacheKey($job, $cache->name, $php, $hasPhp, true), $this->resultCacheKey($job, $cache->name, $php, $hasPhp, false)]
+                : [$this->cacheKey($cache->name, $cache->keyFiles, $php, $hasPhp), $this->cacheKey($cache->name, [], $php, $hasPhp)]]];
         }
 
         $setup = $this->containerSetup($job, $hasPhp, $o['bootstrap']);
@@ -291,7 +299,7 @@ SH;
                 continue; // the artifact is handed over by persist_to_workspace / attach_workspace
             }
 
-            $command = $this->failFast($this->withPrelude(rtrim((string) $step->run, "\n")));
+            $command = $this->failFast($this->withPrelude(rtrim((string) $step->run, "\n"), $job));
 
             if ($step->runOn === 'success') {
                 $steps[] = $this->run($step->name, $command, $timeout, $step->env);
@@ -302,7 +310,9 @@ SH;
 
         foreach ($job->caches as $cache) {
             $steps[] = ['save_cache' => [
-                'key' => $this->cacheKey($cache->name, $cache->keyFiles, $php, $hasPhp),
+                'key' => $cache->isPerCommit()
+                    ? $this->resultCacheKey($job, $cache->name, $php, $hasPhp, true)
+                    : $this->cacheKey($cache->name, $cache->keyFiles, $php, $hasPhp),
                 'paths' => array_map($this->bareDir(...), $cache->paths),
             ]];
         }
@@ -331,9 +341,25 @@ SH;
     }
 
     /** Each CircleCI step is its own shell, so the SLIPWAY_* variables are defined where they are used. */
-    private function withPrelude(string $command): string
+    private function withPrelude(string $command, Job $job): string
     {
-        return str_contains($command, 'SLIPWAY_') ? self::PRELUDE . "\n" . $command : $command;
+        if (! str_contains($command, 'SLIPWAY_')) {
+            return $command;
+        }
+
+        // CircleCI numbers parallel containers from 0; Slipway shards from 1.
+        $shard = $job->isSharded() ? "\n" . 'export SLIPWAY_SHARD="$((CIRCLE_NODE_INDEX + 1))"' : '';
+
+        return self::PRELUDE . $shard . "\n" . $command;
+    }
+
+    /** Result caches: saved per commit, restored from the newest save for the same job (and shard). */
+    private function resultCacheKey(Job $job, string $name, ?string $php, bool $hasPhp, bool $withRevision): string
+    {
+        $key = rtrim($this->cacheKey($name, [], $php, $hasPhp), '-') . '-' . $job->id;
+        $job->isSharded() && $key .= '-{{ .Environment.CIRCLE_NODE_INDEX }}';
+
+        return $key . '-' . ($withRevision ? '{{ .Revision }}' : '');
     }
 
     /**

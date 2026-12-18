@@ -213,6 +213,9 @@ final class GitLabDriver extends AbstractDriver
         $out = ['stage' => $job->stage];
 
         $out['image'] = $hasPhp ? str_replace('{php}', $job->isMatrix() ? '$PHP_VERSION' : $job->phpVersions[0], $image) : $shellImage;
+        if (isset($job->runner['gitlab'])) {
+            $tags = (array) $job->runner['gitlab'];
+        }
         $tags !== [] && $out['tags'] = $tags;
         $out['timeout'] = $job->timeoutMinutes . 'm';
 
@@ -227,8 +230,11 @@ final class GitLabDriver extends AbstractDriver
             $out['allow_failure'] = false; // block the pipeline at the gate instead of skipping past it
         }
 
-        if ($job->isMatrix()) {
-            $out['parallel'] = ['matrix' => [['PHP_VERSION' => $job->phpVersions]]];
+        if ($job->isMatrix() || $job->isSharded()) {
+            $axes = [];
+            $job->isMatrix() && $axes['PHP_VERSION'] = $job->phpVersions;
+            $job->isSharded() && $axes['SLIPWAY_SHARD'] = array_map('strval', $job->shardNumbers());
+            $out['parallel'] = ['matrix' => [$axes]];
         }
 
         if ($job->environment !== null) {
@@ -259,6 +265,13 @@ final class GitLabDriver extends AbstractDriver
             $prefix = ! $this->cacheKeyedByPhp($cache->name) || ! $hasPhp
                 ? $cache->name
                 : $cache->name . '-php' . ($job->isMatrix() ? '$PHP_VERSION' : $job->phpVersions[0]);
+
+            if ($cache->isPerCommit()) {
+                // One cache per job (and shard), overwritten by each successful run.
+                $caches[] = ['key' => $prefix . '-' . $job->id . ($job->isSharded() ? '-$SLIPWAY_SHARD' : ''), 'paths' => $cache->paths];
+                continue;
+            }
+
             $caches[] = ['key' => ['files' => $cache->keyFiles, 'prefix' => $prefix], 'paths' => $cache->paths];
         }
         $caches !== [] && $out['cache'] = $caches;

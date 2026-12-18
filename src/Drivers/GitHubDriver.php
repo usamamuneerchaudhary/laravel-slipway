@@ -23,6 +23,8 @@ use Usamamuneerchaudhary\Slipway\Support\Yaml;
  *   permissions  workflow GITHUB_TOKEN permissions; default ['contents' => 'read'] (least privilege)
  *   pins         action name => ref (tag or full commit SHA) overriding the built-in defaults, e.g.
  *                ['actions/checkout' => '<40-char sha>']. Pinning to SHAs is recommended.
+ *
+ * A stage or step `runner` with a `github` entry replaces `runner` for that job.
  */
 final class GitHubDriver extends AbstractDriver
 {
@@ -380,8 +382,11 @@ final class GitHubDriver extends AbstractDriver
             $out['concurrency'] = ['group' => 'slipway-deploy-' . $job->environment, 'cancel-in-progress' => false];
         }
 
-        if ($job->isMatrix()) {
-            $out['strategy'] = ['fail-fast' => false, 'matrix' => ['php' => $job->phpVersions]];
+        if ($job->isMatrix() || $job->isSharded()) {
+            $matrix = [];
+            $job->isMatrix() && $matrix['php'] = $job->phpVersions;
+            $job->isSharded() && $matrix['shard'] = $job->shardNumbers();
+            $out['strategy'] = ['fail-fast' => false, 'matrix' => $matrix];
         }
 
         if ($job->services !== []) {
@@ -391,10 +396,15 @@ final class GitHubDriver extends AbstractDriver
             }
         }
 
-        $env = array_merge(
-            $this->slipwayEnv(),
-            $this->jobEnv($job, static fn (Service $s): string => '127.0.0.1')
-        );
+        $env = $this->slipwayEnv();
+        if ($job->isSharded()) {
+            $env['SLIPWAY_SHARD'] = '${{ matrix.shard }}';
+            $env['SLIPWAY_SHARD_TOTAL'] = (string) $job->shards;
+        }
+        if ($job->fullHistory) {
+            $env['SLIPWAY_BASE_REF'] = '${{ github.base_ref }}';
+        }
+        $env = array_merge($env, $this->jobEnv($job, static fn (Service $s): string => '127.0.0.1'));
         $out['env'] = $env;
 
         $out['steps'] = $this->steps($job);
@@ -404,7 +414,7 @@ final class GitHubDriver extends AbstractDriver
 
     private function jobName(Job $job): string
     {
-        return $job->isMatrix() ? $job->name . ' (PHP ${{ matrix.php }})' : $job->name;
+        return self::displayName($job, '${{ matrix.php }}', '${{ matrix.shard }}');
     }
 
     /** @return array<string,string> */
@@ -486,8 +496,26 @@ final class GitHubDriver extends AbstractDriver
         }
 
         foreach ($job->caches as $cache) {
-            $files = implode("', '", $cache->keyFiles);
             $phpPart = $this->cacheKeyedByPhp($cache->name) && $job->needsPhp() ? '-php-' . $phpRef : '';
+
+            if ($cache->isPerCommit()) {
+                // Saved for every commit, restored from the newest earlier save. The job id and shard
+                // keep parallel jobs from racing for the same key.
+                $shardPart = $job->isSharded() ? '-${{ matrix.shard }}' : '';
+                $prefix = "{$cache->name}-\${{ runner.os }}{$phpPart}-{$job->id}{$shardPart}-";
+                $steps[] = [
+                    'name' => 'Cache ' . $this->cacheLabel($cache),
+                    'uses' => $this->action('actions/cache'),
+                    'with' => [
+                        'path' => implode("\n", $cache->paths),
+                        'key' => $prefix . '${{ github.sha }}',
+                        'restore-keys' => $prefix,
+                    ],
+                ];
+                continue;
+            }
+
+            $files = implode("', '", $cache->keyFiles);
             $prefix = "{$cache->name}-\${{ runner.os }}{$phpPart}-";
             $steps[] = [
                 'name' => 'Cache ' . $cache->name . ' dependencies',

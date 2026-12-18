@@ -759,6 +759,10 @@ SH;
     private function jobEnv(Job $job, string $driver): array
     {
         $env = $job->env;
+        if ($job->isSharded()) {
+            // One local run covers the whole suite: shard 1 of 1.
+            $env = ['SLIPWAY_SHARD' => '1', 'SLIPWAY_SHARD_TOTAL' => '1'] + $env;
+        }
         foreach ($job->services as $service) {
             $host = $driver === 'gitlab' ? $service->name : '127.0.0.1';
             foreach ($service->appEnv as $name => $value) {
