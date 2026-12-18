@@ -23,6 +23,8 @@ use Usamamuneerchaudhary\Slipway\Support\Yaml;
  *   resource_class  CircleCI resource class applied to every job, e.g. "medium"
  *   context         list of CircleCI contexts applied to every job that uses a secret
  *   serial_deploys  serialise deploys per environment with "serial-group"; default true
+ *
+ * A stage or step `runner` with a `circleci` entry replaces `resource_class` for that job.
  */
 final class CircleCiDriver extends AbstractDriver
 {
@@ -94,6 +96,7 @@ SH;
 
     public function render(Pipeline $pipeline, array $options = []): string
     {
+        $this->beginRender();
         $o = $this->resolveOptions($options['options'] ?? []);
 
         $jobs = [];
@@ -112,7 +115,76 @@ SH;
             'workflows' => [$this->workflowName($pipeline) => $workflow],
         ];
 
-        return Yaml::dump($this->deepMerge($doc, $options['raw'] ?? []));
+        foreach ($pipeline->jobs as $job) {
+            if ($job->fullHistory) {
+                $this->diagnose('CircleCI: diff_only steps check every file on CircleCI, which does not tell a job the pull request\'s target branch.');
+            }
+        }
+
+        $raw = $options['raw'] ?? [];
+        $doc = $this->mergeRaw($doc, $raw);
+        $this->lint($doc, array_keys($jobs), is_array($raw) ? $raw : []);
+
+        return Yaml::dump($doc);
+    }
+
+    /**
+     * Structural checks on the final file, after `raw` was merged.
+     *
+     * @param array<string,mixed> $doc
+     * @param list<string>        $generated
+     * @param array<mixed>        $raw
+     * @throws RenderException
+     */
+    private function lint(array $doc, array $generated, array $raw): void
+    {
+        $errors = [];
+        $jobs = is_array($doc['jobs'] ?? null) ? $doc['jobs'] : [];
+        $missing = static function (array $job): array {
+            $lacks = [];
+            if (! isset($job['docker']) && ! isset($job['machine']) && ! isset($job['macos']) && ! isset($job['executor'])) {
+                $lacks[] = 'an executor (docker, machine, macos or executor)';
+            }
+            (! isset($job['steps']) || ! is_array($job['steps']) || $job['steps'] === []) && $lacks[] = 'steps';
+
+            return $lacks;
+        };
+
+        $rawJobs = is_array($raw['jobs'] ?? null) ? $raw['jobs'] : [];
+        $this->checkRawJobs($jobs, $rawJobs, $generated, 'raw.jobs', $missing, $errors);
+
+        foreach ($jobs as $id => $job) {
+            if (in_array((string) $id, $generated, true) && is_array($job) && $missing($job) !== []) {
+                $errors[] = "jobs.{$id}: has no " . implode(' or ', $missing($job)) . " after raw was merged. Check drivers.circleci.raw.jobs.{$id}.";
+            }
+        }
+
+        foreach (is_array($doc['workflows'] ?? null) ? $doc['workflows'] : [] as $name => $workflow) {
+            $entries = is_array($workflow) && is_array($workflow['jobs'] ?? null) ? $workflow['jobs'] : [];
+            $names = [];
+            foreach ($entries as $entry) {
+                $job = is_string($entry) ? $entry : (is_array($entry) ? (string) array_key_first($entry) : '');
+                $settings = is_array($entry) && is_array($entry[$job] ?? null) ? $entry[$job] : [];
+                $names[] = is_string($settings['name'] ?? null) ? $settings['name'] : $job;
+
+                if (($settings['type'] ?? null) !== 'approval' && ! str_contains($job, '/') && ! isset($jobs[$job])) {
+                    $errors[] = "workflows.{$name}: job [{$job}] is not defined under jobs.";
+                }
+            }
+
+            foreach ($entries as $entry) {
+                $job = is_array($entry) ? (string) array_key_first($entry) : null;
+                foreach ($job !== null && is_array($entry[$job] ?? null) && is_array($entry[$job]['requires'] ?? null) ? $entry[$job]['requires'] : [] as $required) {
+                    if (is_string($required) && ! in_array($required, $names, true)) {
+                        $errors[] = "workflows.{$name}.{$job}.requires: [{$required}] is not a job in this workflow.";
+                    }
+                }
+            }
+        }
+
+        if ($errors !== []) {
+            throw new RenderException($errors);
+        }
     }
 
     // ---------------------------------------------------------------------

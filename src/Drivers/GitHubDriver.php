@@ -85,6 +85,7 @@ final class GitHubDriver extends AbstractDriver
 
     public function render(Pipeline $pipeline, array $options = []): string
     {
+        $this->beginRender();
         $o = $this->loadPins($options);
 
         $runner = $this->stringOption($o, 'runner', 'ubuntu-latest');
@@ -109,14 +110,112 @@ final class GitHubDriver extends AbstractDriver
         }
 
         $jobs = [];
+        $errors = [];
         foreach ($pipeline->jobs as $job) {
-            $jobs[$job->id] = $this->job($job, $pipeline, $runner);
+            try {
+                $jobs[$job->id] = $this->job($job, $pipeline, $runner);
+            } catch (RenderException $e) {
+                array_push($errors, ...$e->errors);
+            }
+        }
+        if ($errors !== []) {
+            throw new RenderException(array_values(array_unique($errors)));
         }
         $workflow['jobs'] = $jobs;
 
-        $workflow = $this->deepMerge($workflow, $options['raw'] ?? []);
+        $raw = $options['raw'] ?? [];
+        $workflow = $this->mergeRaw($workflow, $raw);
+        $this->lint($workflow, array_keys($jobs), is_array($raw) ? $raw : []);
 
         return Yaml::dump($workflow);
+    }
+
+    /**
+     * The status-check name GitHub shows for one job (one matrix entry of it). Branch protection
+     * requires checks by this name.
+     */
+    public static function checkName(Job $job, ?string $php = null, ?int $shard = null): string
+    {
+        return self::displayName($job, $php ?? '${{ matrix.php }}', $shard === null ? '${{ matrix.shard }}' : (string) $shard);
+    }
+
+    private static function displayName(Job $job, string $php, string $shard): string
+    {
+        $parts = [];
+        $job->isMatrix() && $parts[] = 'PHP ' . $php;
+        $job->isSharded() && $parts[] = $shard . '/' . $job->shards;
+
+        return $parts === [] ? $job->name : $job->name . ' (' . implode(', ', $parts) . ')';
+    }
+
+    /**
+     * Structural checks on the final workflow, after `raw` was merged: catches what GitHub would
+     * only reject after the push (a job without runs-on or steps, needs on a job that does not exist).
+     *
+     * @param array<string,mixed> $workflow
+     * @param list<string>        $generated
+     * @param array<mixed>        $raw
+     * @throws RenderException
+     */
+    private function lint(array $workflow, array $generated, array $raw): void
+    {
+        $errors = [];
+        $jobs = $workflow['jobs'] ?? null;
+
+        if (! is_array($jobs) || $jobs === [] || array_is_list($jobs)) {
+            throw new RenderException(['jobs: the workflow has no jobs map after raw was merged.']);
+        }
+
+        $missing = static function (array $job): array {
+            if (isset($job['uses'])) {
+                return []; // a reusable workflow call has neither runs-on nor steps
+            }
+
+            $lacks = [];
+            (! isset($job['runs-on']) || $job['runs-on'] === '' || $job['runs-on'] === []) && $lacks[] = 'runs-on';
+            (! isset($job['steps']) || ! is_array($job['steps']) || $job['steps'] === []) && $lacks[] = 'steps';
+
+            return $lacks;
+        };
+
+        $rawJobs = is_array($raw['jobs'] ?? null) ? $raw['jobs'] : [];
+        $this->checkRawJobs($jobs, $rawJobs, $generated, 'raw.jobs', $missing, $errors);
+
+        $ids = array_map('strval', array_keys($jobs));
+        foreach ($jobs as $id => $job) {
+            $at = in_array((string) $id, $generated, true) ? "jobs.{$id}" : "raw.jobs.{$id}";
+
+            if (! is_array($job)) {
+                $errors[] = "{$at}: must be a map.";
+                continue;
+            }
+
+            if (in_array((string) $id, $generated, true)) {
+                $lacks = $missing($job);
+                if ($lacks !== []) {
+                    $errors[] = "{$at}: has no " . implode(' or ', $lacks) . " after raw was merged. Check drivers.github.raw.jobs.{$id}.";
+                }
+            }
+
+            foreach (is_array($job['steps'] ?? null) ? $job['steps'] : [] as $i => $step) {
+                if (! is_array($step) || (! isset($step['run']) && ! isset($step['uses']))) {
+                    $errors[] = "{$at}.steps.{$i}: a step needs \"run\" or \"uses\".";
+                }
+            }
+
+            $needs = $job['needs'] ?? [];
+            foreach (is_array($needs) ? $needs : [$needs] as $need) {
+                if (! is_string($need) || ! in_array($need, $ids, true)) {
+                    $errors[] = "{$at}.needs: [" . (is_scalar($need) ? $need : get_debug_type($need)) . '] is not a job in this workflow. Jobs: ' . implode(', ', $ids) . '.';
+                } elseif ($need === (string) $id) {
+                    $errors[] = "{$at}.needs: a job cannot need itself.";
+                }
+            }
+        }
+
+        if ($errors !== []) {
+            throw new RenderException($errors);
+        }
     }
 
     /**

@@ -26,6 +26,8 @@ use Usamamuneerchaudhary\Slipway\Support\Yaml;
  *   bootstrap    list of shell lines that REPLACE the built-in PHP/Node bootstrap (e.g. [] when
  *                you supply a pre-built image)
  *   size         optional step size, "2x", "4x", ...
+ *
+ * A stage or step `runner` with a `bitbucket` entry replaces `size` for that job.
  */
 final class BitbucketDriver extends AbstractDriver
 {
@@ -75,8 +77,12 @@ final class BitbucketDriver extends AbstractDriver
         ];
     }
 
+    /** Caches Bitbucket defines itself; steps may use them without a definition. */
+    private const PREDEFINED_CACHES = ['composer', 'node', 'pip', 'maven', 'gradle', 'docker', 'dotnetcore', 'ivy2', 'sbt', 'cocoapods'];
+
     public function render(Pipeline $pipeline, array $options = []): string
     {
+        $this->beginRender();
         $o = $options['options'] ?? [];
         $this->assertOptions($o, ['image', 'shell_image', 'bootstrap', 'size']);
 
@@ -144,7 +150,64 @@ final class BitbucketDriver extends AbstractDriver
         $definitions !== [] && $doc['definitions'] = $definitions;
         $doc['pipelines'] = $pipelines;
 
-        return Yaml::dump($this->deepMerge($doc, $options['raw'] ?? []));
+        $doc = $this->mergeRaw($doc, $options['raw'] ?? []);
+        $this->lint($doc);
+
+        return Yaml::dump($doc);
+    }
+
+    /**
+     * Structural checks on the final file, after `raw` was merged: every step has a script and
+     * every cache or service it names is defined.
+     *
+     * @param array<string,mixed> $doc
+     * @throws RenderException
+     */
+    private function lint(array $doc): void
+    {
+        $errors = [];
+        $caches = array_keys(is_array($doc['definitions']['caches'] ?? null) ? $doc['definitions']['caches'] : []);
+        $services = array_keys(is_array($doc['definitions']['services'] ?? null) ? $doc['definitions']['services'] : []);
+
+        if (! is_array($doc['pipelines'] ?? null) || $doc['pipelines'] === []) {
+            throw new RenderException(['pipelines: missing after raw was merged.']);
+        }
+
+        $walk = function (mixed $node, string $path) use (&$walk, &$errors, $caches, $services): void {
+            if (! is_array($node)) {
+                return;
+            }
+
+            if (isset($node['step']) && is_array($node['step'])) {
+                $step = $node['step'];
+                $at = $path . ' (' . (is_string($step['name'] ?? null) ? $step['name'] : 'unnamed step') . ')';
+                $script = $step['script'] ?? null;
+                if (! is_array($script) || $script === []) {
+                    $errors[] = "{$at}: a step needs a non-empty \"script\".";
+                }
+                foreach (is_array($step['caches'] ?? null) ? $step['caches'] : [] as $cache) {
+                    if (is_string($cache) && ! in_array($cache, $caches, true) && ! in_array($cache, self::PREDEFINED_CACHES, true)) {
+                        $errors[] = "{$at}: cache [{$cache}] is not defined under definitions.caches.";
+                    }
+                }
+                foreach (is_array($step['services'] ?? null) ? $step['services'] : [] as $service) {
+                    if (is_string($service) && $service !== 'docker' && ! in_array($service, $services, true)) {
+                        $errors[] = "{$at}: service [{$service}] is not defined under definitions.services.";
+                    }
+                }
+
+                return;
+            }
+
+            foreach ($node as $key => $child) {
+                $walk($child, $path . '.' . $key);
+            }
+        };
+        $walk($doc['pipelines'], 'pipelines');
+
+        if ($errors !== []) {
+            throw new RenderException($errors);
+        }
     }
 
     // ---------------------------------------------------------------------
