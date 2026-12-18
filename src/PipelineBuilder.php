@@ -7,6 +7,8 @@ namespace Usamamuneerchaudhary\Slipway;
 use InvalidArgumentException;
 use Throwable;
 use Usamamuneerchaudhary\Slipway\Config\ConfigException;
+use Usamamuneerchaudhary\Slipway\Config\Schema;
+use Usamamuneerchaudhary\Slipway\Contracts\CachesResults;
 use Usamamuneerchaudhary\Slipway\Contracts\Deployer;
 use Usamamuneerchaudhary\Slipway\Contracts\PipelineStep;
 use Usamamuneerchaudhary\Slipway\Deployers\DeployScript;
@@ -178,10 +180,61 @@ final class PipelineBuilder
             }
             $ids[$id] = true;
 
-            $jobs[] = $this->buildCiJob($id, $name, $label, array_map(static fn (array $u): Contribution => $u['contribution'], $group), $stage['options'], $config, $enabled, $previous);
+            $runner = $stage['options']['runner'] ?? [];
+            $stepRunners = array_values(array_filter(array_map(static fn (array $u): array => $u['runner'], $group)));
+            if ($stepRunners !== []) {
+                $distinct = array_unique(array_map(static fn (array $r): string => (string) json_encode($r), $stepRunners));
+                if (count($distinct) > 1 || count($stepRunners) < count($group)) {
+                    $this->errors[] = "stages.{$name}: steps that share a job must use the same runner. Set \"parallel\" => true so each step gets its own job, or set \"runner\" on the stage.";
+                }
+                $runner = $stepRunners[0];
+            }
+
+            $cachePaths = [];
+            foreach ($group as $unit) {
+                array_push($cachePaths, ...$unit['cache']);
+            }
+
+            $jobs[] = $this->buildCiJob(
+                $id,
+                $name,
+                $label,
+                array_map(static fn (array $u): Contribution => $u['contribution'], $group),
+                $stage['options'],
+                $config,
+                $enabled,
+                $previous,
+                $runner,
+                $cachePaths,
+            );
         }
 
         return $jobs;
+    }
+
+    /**
+     * One job that needs every CI job and fails when any of them failed or was cancelled, so branch
+     * protection can require a single, stable check name however jobs are renamed or split.
+     *
+     * @param list<Job>           $ciJobs
+     * @param array<string,mixed> $config
+     * @param list<string>        $enabled
+     */
+    private function gateJob(string $name, array $ciJobs, array $config, array $enabled): Job
+    {
+        return new Job(
+            id: Schema::GATE_STAGE,
+            name: $name,
+            stage: Schema::GATE_STAGE,
+            needs: array_map(static fn (Job $j): string => $j->id, $ciJobs),
+            phpVersions: [],
+            extensions: $config['extensions'],
+            steps: [Step::run('All required jobs passed', 'echo "All required jobs passed."')],
+            timeoutMinutes: min(10, $config['timeouts']['default']),
+            events: $enabled,
+            env: $config['env'],
+            gate: true,
+        );
     }
 
     /**
@@ -214,15 +267,23 @@ final class PipelineBuilder
     /**
      * @param array<string,mixed> $entry
      * @param array<string,mixed> $config
-     * @return array{label:string,contribution:Contribution}|null
+     * @return array{label:string,contribution:Contribution,runner:array<string,string|list<string>>,cache:list<string>}|null
      */
     private function resolveEntry(string $stage, array $entry, array $config): ?array
     {
+        $runner = $entry['runner'] ?? [];
+        $cache = $entry['cache'] ?? [];
+
         if ($entry['kind'] === 'inline') {
-            return [
-                'label' => $entry['name'],
-                'contribution' => Contribution::steps(Step::run($entry['name'], $entry['run'], $entry['env'], $entry['secrets'])),
-            ];
+            $contribution = Contribution::steps(Step::run($entry['name'], $entry['run'], $entry['env'], $entry['secrets']));
+            $services = $entry['services'] ?? [];
+            if ($services !== []) {
+                $contribution = $contribution
+                    ->withServices(array_keys($services))
+                    ->withServiceOptions(array_filter($services, static fn (array $o): bool => $o !== []));
+            }
+
+            return ['label' => $entry['name'], 'contribution' => $contribution, 'runner' => $runner, 'cache' => $cache];
         }
 
         $ref = $entry['ref'];
@@ -247,6 +308,10 @@ final class PipelineBuilder
             $options['paths'] = $config['artifact']['paths'];
         }
 
+        if ($step instanceof CachesResults) {
+            $step = $step->withResultCache($this->toolCaches($config));
+        }
+
         try {
             $contribution = $step->contribute($options);
         } catch (InvalidArgumentException $e) {
@@ -259,7 +324,7 @@ final class PipelineBuilder
             return null;
         }
 
-        return ['label' => $this->labelFor($ref), 'contribution' => $contribution];
+        return ['label' => $this->labelFor($ref), 'contribution' => $contribution, 'runner' => $runner, 'cache' => $cache];
     }
 
     /**
@@ -268,6 +333,8 @@ final class PipelineBuilder
      * @param array<string,mixed> $config
      * @param list<string>        $enabled
      * @param list<string>        $previous
+     * @param array<string,string|list<string>> $runner
+     * @param list<string>        $cachePaths Extra cached paths set on the steps of this job.
      */
     private function buildCiJob(
         string $id,
@@ -278,25 +345,47 @@ final class PipelineBuilder
         array $config,
         array $enabled,
         array $previous,
+        array $runner = [],
+        array $cachePaths = [],
     ): Job {
         $steps = [];
         $services = $options['services'];
+        $serviceOptions = [];
+        foreach ($options['service_options'] ?? [] as $service => $opts) {
+            $serviceOptions[$service] = $opts;
+        }
         $artifactPaths = [];
         $env = array_merge($config['env'], $options['env']);
         $needsNode = false;
         $needsBun = false;
         $coverage = null;
         $noDev = false;
+        $shards = $options['shards'] ?? 1;
+        $resultCaches = [];
+        $fullHistory = false;
 
         foreach ($contributions as $c) {
             array_push($steps, ...$c->steps);
             $services = array_merge($services, $c->services);
+            foreach ($c->serviceOptions as $service => $opts) {
+                $serviceOptions[$service] = array_merge($serviceOptions[$service] ?? [], $opts);
+            }
             $artifactPaths = array_merge($artifactPaths, $c->artifactPaths);
             $env = array_merge($env, $c->env);
             $needsNode = $needsNode || $c->requiresNode;
             $needsBun = $needsBun || $c->requiresBun;
             $coverage ??= $c->coverage;
             $noDev = $noDev || $c->noDev;
+            $fullHistory = $fullHistory || $c->fullHistory;
+            foreach ($c->caches as $cache) {
+                $resultCaches[$cache->name] ??= $cache;
+            }
+            if ($c->shards > 1) {
+                if ($shards > 1 && $shards !== $c->shards) {
+                    $this->errors[] = "stages.{$stage}: shards is set to {$shards} on the stage and {$c->shards} on a step. Set it in one place.";
+                }
+                $shards = $c->shards;
+            }
             if ($c->tia !== null) {
                 $this->tiaSpecs[] = $c->tia;
             }
@@ -339,7 +428,10 @@ final class PipelineBuilder
         $serviceModels = [];
         foreach ($services as $service) {
             if (ServiceCatalog::has($service)) {
-                $serviceModels[] = ServiceCatalog::get($service);
+                $serviceModels[] = ServiceCatalog::configured(
+                    $service,
+                    array_merge($config['services'][$service] ?? [], $serviceOptions[$service] ?? [])
+                );
             } else {
                 $this->errors[] = "stages.{$stage}.services: unknown service [{$service}]; available: " . implode(', ', ServiceCatalog::names());
             }
@@ -363,6 +455,21 @@ final class PipelineBuilder
             if ($bun !== null) {
                 $caches[] = new CacheDef('bun', ['node_modules/'], [$this->bunKeyFile()]);
             }
+        }
+
+        if ($this->toolCaches($config)) {
+            array_push($caches, ...array_values($resultCaches));
+        }
+
+        $paths = array_values(array_unique(array_merge($config['cache_paths'] ?? [], $options['cache'] ?? [], $cachePaths)));
+        $names = array_map(static fn (CacheDef $c): string => $c->name, $caches);
+        foreach ($paths as $path) {
+            $name = 'path-' . $this->slug($path);
+            while (in_array($name, $names, true)) {
+                $name .= '-x';
+            }
+            $names[] = $name;
+            $caches[] = CacheDef::results($name, [$path]);
         }
 
         $events = $options['on'] ?? ($artifactPaths !== [] ? array_values(array_intersect(['push', 'tag', 'manual'], $enabled)) : $enabled);
@@ -397,6 +504,9 @@ final class PipelineBuilder
             artifactPaths: $artifactPaths,
             consumesArtifact: false,
             env: $env,
+            runner: $runner,
+            shards: $shards,
+            fullHistory: $fullHistory,
         );
     }
 
@@ -593,6 +703,62 @@ final class PipelineBuilder
         $t->manual && $events[] = 'manual';
 
         return $events;
+    }
+
+    /**
+     * Whether built-in steps keep their result caches (PHPStan, Pint, Pest). Follows `cache` unless
+     * `cache.tools` says otherwise.
+     *
+     * @param array<string,mixed> $config
+     */
+    private function toolCaches(array $config): bool
+    {
+        return (bool) ($config['cache_tools'] ?? $config['cache']);
+    }
+
+    /**
+     * Settings that only some providers can honour, reported once with the drivers they affect.
+     *
+     * @param list<Job>           $jobs
+     * @param array<string,mixed> $config
+     */
+    private function crossDriverWarnings(array $jobs, array $config): void
+    {
+        $enabled = [];
+        foreach ($config['drivers'] as $driver => $driverConfig) {
+            if ($driverConfig['enabled']) {
+                $enabled[] = (string) $driver;
+            }
+        }
+        $others = array_values(array_diff($enabled, ['github']));
+
+        foreach ($jobs as $job) {
+            if ($job->runner !== []) {
+                $missing = array_values(array_diff($enabled, array_keys($job->runner)));
+                if ($missing !== []) {
+                    $this->warn("stages.{$job->stage}: \"runner\" names no runner for " . implode(', ', $missing)
+                        . ', so those jobs use the default runner. Give a map such as [\'github\' => \'ubuntu-latest-8-cores\', \'gitlab\' => [\'large\']] to size them too.');
+                }
+            }
+
+            if ($others === []) {
+                continue;
+            }
+
+            foreach ($job->services as $service) {
+                if ($service->tmpfs) {
+                    $this->warn("Service [{$service->name}] with tmpfs: only GitHub Actions and local runs can mount its data directory in memory. "
+                        . implode(', ', $others) . ' start it without tmpfs.');
+                }
+            }
+
+            foreach ($job->steps as $step) {
+                if (is_string($step->run) && str_contains($step->run, '${{')) {
+                    $this->warn("stages.{$job->stage}: step [{$step->name}] contains a \"\${{ }}\" expression, which only GitHub Actions evaluates. "
+                        . implode(', ', $others) . ' pass it to the shell unchanged. Use $SLIPWAY_SHARD, $SLIPWAY_SHA or a stage env variable instead.');
+                }
+            }
+        }
     }
 
     /** @param array<string,mixed> $config */
