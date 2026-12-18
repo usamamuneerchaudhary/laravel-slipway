@@ -29,7 +29,7 @@ return [
 
     'stages' => [
         'quality' => ['pint', 'larastan', 'composer-audit', 'secret-scan'],
-        'test'    => ['matrix' => true, 'steps' => ['pest' => ['services' => ['mysql']]]],
+        'test'    => ['matrix' => true, 'steps' => ['pest' => ['parallel' => 4, 'shards' => 3, 'services' => ['mysql']]]],
         'build'   => ['build-assets' => ['preset' => 'vite'], 'sentry' => ['org' => 'acme', 'project' => 'web'], 'build-artifact'],
     ],
 
@@ -40,6 +40,7 @@ return [
                          'verify' => ['url_secret' => 'PRODUCTION_URL'], 'options' => ['host' => 'app.example.com', 'user' => 'deploy', 'path' => '/var/www/app']],
     ],
 
+    'gate'     => 'CI passed',   // the one check branch protection needs
     'policies' => ['tests-before-deploy', 'approval-for-production', 'rollback-for-production'],
     'secrets'  => ['SSH_PRIVATE_KEY', 'SSH_KNOWN_HOSTS', 'STAGING_URL', 'PRODUCTION_URL', 'SENTRY_AUTH_TOKEN'],
 ];
@@ -98,6 +99,10 @@ Presets, library setup, the config reference, deployers, policies and extension 
 * [Environments and deployers](https://laravel-slipway.mintlify.site/environments)
 * [Security model](https://laravel-slipway.mintlify.site/security-model)
 * [Extending](https://laravel-slipway.mintlify.site/extending)
+* [Inline steps](https://laravel-slipway.mintlify.site/inline-steps) and [raw overrides](https://laravel-slipway.mintlify.site/raw-overrides)
+* [Provider behaviour: concurrency and caches](https://laravel-slipway.mintlify.site/provider-behaviour)
+* [Pest TIA in CI](https://laravel-slipway.mintlify.site/tia)
+* [Speed up CI](https://laravel-slipway.mintlify.site/speed-up-ci): sharding, tmpfs databases, tool caches and a gate job
 
 ## Testing
 
