@@ -25,6 +25,10 @@ jobs:
           keys:
             - v1-composer-php8.5-{{ checksum "composer.json" }}
             - v1-composer-php8.5-
+      - restore_cache:
+          keys:
+            - v1-pint-php8.5-quality-{{ .Revision }}
+            - v1-pint-php8.5-quality-
       - run:
           name: Prepare environment
           command: |
@@ -47,7 +51,9 @@ jobs:
       - run:
           name: Check code style (Pint)
           command: |
-            vendor/bin/pint --test
+            set -e
+            mkdir -p .slipway-cache/pint
+            vendor/bin/pint --test --cache-file=.slipway-cache/pint/pint.cache
           no_output_timeout: 15m
       - run:
           name: Validate composer.json
@@ -68,6 +74,10 @@ jobs:
           key: v1-composer-php8.5-{{ checksum "composer.json" }}
           paths:
             - vendor
+      - save_cache:
+          key: v1-pint-php8.5-quality-{{ .Revision }}
+          paths:
+            - .slipway-cache/pint
   slipway-guard:
     docker:
       - image: php:8.5-cli
@@ -143,6 +153,10 @@ jobs:
           keys:
             - v1-composer-php<< parameters.php_version >>-{{ checksum "composer.json" }}
             - v1-composer-php<< parameters.php_version >>-
+      - restore_cache:
+          keys:
+            - v1-pest-php<< parameters.php_version >>-test-{{ .Revision }}
+            - v1-pest-php<< parameters.php_version >>-test-
       - run:
           name: Prepare environment
           command: |
@@ -165,12 +179,16 @@ jobs:
       - run:
           name: Run tests (Pest)
           command: |
-            vendor/bin/pest
+            vendor/bin/pest --cache-directory=.slipway-cache/phpunit
           no_output_timeout: 15m
       - save_cache:
           key: v1-composer-php<< parameters.php_version >>-{{ checksum "composer.json" }}
           paths:
             - vendor
+      - save_cache:
+          key: v1-pest-php<< parameters.php_version >>-test-{{ .Revision }}
+          paths:
+            - .slipway-cache/phpunit
 workflows:
   ci:
     when: (pipeline.event.name == "pull_request") or (pipeline.event.name == "push" and (pipeline.git.branch == "main")) or (pipeline.event.name == "schedule") or (pipeline.event.name == "api")
