@@ -42,8 +42,8 @@ add it to `.gitignore` if you run the CI commands on your machine.
 - Features left out because `strict` is false are listed in a box at the end of `slipway:compile` and in a header
   comment of the provider's file.
 - `Contracts\CachesResults` and `Contracts\ReportsDiagnostics` for custom steps and drivers.
-- Documentation pages in `docs/`: inline steps, raw overrides and job ids, provider behaviour for concurrency and
-  caches, Pest TIA in CI, and a "Speed up CI" recipe.
+- Documentation: inline steps and step keys, raw overrides and job ids, provider behaviour for concurrency and
+  caches, Pest TIA in CI, and a "Speed up CI" guide.
 
 ### Changed
 
