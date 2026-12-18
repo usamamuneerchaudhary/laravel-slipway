@@ -18,6 +18,10 @@ final class Contribution
      * @param string|null          $coverage      Coverage driver for setup-php ("pcov" | "xdebug").
      * @param bool                 $noDev         Install Composer dependencies with --no-dev.
      * @param array{php?:string,schedule?:string,coverage?:string,parallel?:bool}|null $tia
+     * @param array<string,array<string,mixed>> $serviceOptions Service alias => options (version, image, tmpfs).
+     * @param int                  $shards        Split the job into this many shards (1 = no sharding).
+     * @param list<CacheDef>       $caches        Result caches the step keeps between runs.
+     * @param bool                 $fullHistory   The step compares against the pull request's target branch.
      */
     public function __construct(
         public readonly array $steps,
@@ -29,6 +33,10 @@ final class Contribution
         public readonly bool $noDev = false,
         public readonly bool $requiresBun = false,
         public readonly ?array $tia = null,
+        public readonly array $serviceOptions = [],
+        public readonly int $shards = 1,
+        public readonly array $caches = [],
+        public readonly bool $fullHistory = false,
     ) {
     }
 
@@ -51,6 +59,27 @@ final class Contribution
     public function withServices(array $services): self
     {
         return $this->copy(['services' => $services]);
+    }
+
+    /** @param array<string,array<string,mixed>> $options Service alias => options (version, image, tmpfs). */
+    public function withServiceOptions(array $options): self
+    {
+        return $this->copy(['serviceOptions' => $options]);
+    }
+
+    public function withShards(int $shards): self
+    {
+        return $this->copy(['shards' => $shards]);
+    }
+
+    public function withCache(CacheDef ...$caches): self
+    {
+        return $this->copy(['caches' => [...$this->caches, ...array_values($caches)]]);
+    }
+
+    public function withFullHistory(): self
+    {
+        return $this->copy(['fullHistory' => true]);
     }
 
     /** @param list<string> $paths */

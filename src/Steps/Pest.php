@@ -7,13 +7,15 @@ namespace Usamamuneerchaudhary\Slipway\Steps;
 use InvalidArgumentException;
 use Usamamuneerchaudhary\Slipway\Model\Contribution;
 
-/** Pest test runner. `parallel` needs Pest's built-in parallel runner (paratest). */
+/**
+ * Pest test runner. `parallel` needs Pest's built-in parallel runner (paratest); `shards` needs Pest 4.
+ */
 final class Pest extends AbstractTestStep
 {
     public function contribute(array $options): Contribution
     {
         $tia = $this->tiaSpec($options);
-        $runsInParallel = ($options['parallel'] ?? false) === true;
+        $runsInParallel = ($options['parallel'] ?? false) !== false;
         unset($options['tia']);
         $contribution = parent::contribute($options);
 
@@ -46,6 +48,12 @@ final class Pest extends AbstractTestStep
     protected function coverageArgs(bool|int $coverage): string
     {
         return is_int($coverage) ? '--coverage --min=' . $coverage : '--coverage';
+    }
+
+    /** Pest 4+: `--shard=2/3` runs the second of three slices of the suite. */
+    protected function shardArgs(): ?string
+    {
+        return '--shard="$SLIPWAY_SHARD/$SLIPWAY_SHARD_TOTAL"';
     }
 
     /**

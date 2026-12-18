@@ -27,7 +27,10 @@ return [
     'name' => 'CI',
 
     // Which providers to generate. Each can override the output `path`, add `options`
-    // specific to that provider, or merge extra YAML through `raw`.
+    // specific to that provider, or merge extra YAML through `raw`. In `raw`, maps merge,
+    // lists replace, 'key' => null removes a generated key, and 'steps+' / '+steps' append
+    // to / prepend to a generated list. A raw job id that Slipway does not generate fails
+    // compilation unless it is a complete job.
     'drivers' => [
         'github' => ['enabled' => true],
         'bitbucket' => ['enabled' => false],
@@ -73,8 +76,16 @@ return [
     // Default job timeout in minutes. A stuck job should not burn a runner for hours.
     'timeouts' => ['default' => 20],
 
-    // Cache Composer and npm dependencies between runs.
+    // Cache dependencies (Composer, npm, Bun) and tool results (PHPStan, Pint, Pest) between runs.
+    // A map turns parts off or adds directories: ['dependencies' => true, 'tools' => true, 'paths' => ['.phpstan-cache']].
     'cache' => true,
+
+    // One job named this that needs every CI job and fails if any failed or was cancelled.
+    // Require only this check in branch protection; renaming or splitting jobs then never strands it.
+    'gate' => false, // e.g. 'CI passed'
+
+    // Service versions and options, for every job that uses the service.
+    // 'services' => ['mysql' => ['version' => '8.0', 'tmpfs' => true]],
 
     // Non-secret environment variables for every job.
     'env' => [],
@@ -91,6 +102,9 @@ return [
     |   'larastan' => ['level' => 6]            an alias with options
     |   ['run' => 'php artisan lint:routes']    an inline command (POSIX sh)
     |
+    | Inline commands take: run, name, env, secrets, services, runner, cache (extra paths).
+    | Every alias also takes runner and cache, which configure the job the step runs in.
+    |
     | Built-in aliases: pint, larastan, composer-validate, composer-audit, npm-audit,
     |                   npm-test, rector, secret-scan, pest, phpunit, infection,
     |                   build-assets, build-artifact, sentry
@@ -99,7 +113,12 @@ return [
     |   The baseline uses --parallel when the pest step does, unless tia.parallel is set.
     | build-assets presets: npm (default), vite (npx vite build unless script is set), bun (needs 'bun' => '1.2.21').
     |
-    | Stage options: matrix, php, parallel (one job per step), services, timeout, on, env.
+    | pest: 'parallel' => 4 (processes), 'shards' => 3 (one job per shard, named "Test (1/3)").
+    | pint, larastan: 'diff_only' => true checks only the files a pull request changes.
+    |
+    | Stage options: matrix, php, parallel (one job per step), services, timeout, on, env,
+    |                runner (a runs-on label, or ['github' => ..., 'gitlab' => [...], 'circleci' => ..., 'bitbucket' => '2x']),
+    |                shards ($SLIPWAY_SHARD and $SLIPWAY_SHARD_TOTAL for your own commands), cache (extra paths).
     |
     */
     'stages' => [

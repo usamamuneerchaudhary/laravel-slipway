@@ -6,15 +6,199 @@ namespace Usamamuneerchaudhary\Slipway\Drivers;
 
 use InvalidArgumentException;
 use Usamamuneerchaudhary\Slipway\Contracts\Driver;
+use Usamamuneerchaudhary\Slipway\Contracts\ReportsDiagnostics;
 use Usamamuneerchaudhary\Slipway\Model\Job;
 use Usamamuneerchaudhary\Slipway\Model\Service;
 use Usamamuneerchaudhary\Slipway\Model\Step;
 use Usamamuneerchaudhary\Slipway\Support\Shell;
 
-abstract class AbstractDriver implements Driver
+abstract class AbstractDriver implements Driver, ReportsDiagnostics
 {
     /** Name of the single build artifact shared between jobs (where the provider names it). */
     protected const ARTIFACT_NAME = 'slipway-build';
+
+    /** @var list<string> Warnings from the current render. */
+    protected array $diagnostics = [];
+
+    /** @return list<string> */
+    public function diagnostics(): array
+    {
+        return $this->diagnostics;
+    }
+
+    /** Call at the start of render(): drivers are shared, so warnings must not leak between renders. */
+    protected function beginRender(): void
+    {
+        $this->diagnostics = [];
+    }
+
+    protected function diagnose(string $message): void
+    {
+        if (! in_array($message, $this->diagnostics, true)) {
+            $this->diagnostics[] = $message;
+        }
+    }
+
+    /**
+     * Merge the driver's `raw` overrides into the generated document.
+     *
+     *   maps merge recursively; lists and scalars replace
+     *   'key' => null      removes a key the generated document has (a key it lacks is added as null)
+     *   'key+' => [...]    appends to the list at key
+     *   '+key' => [...]    prepends to the list at key
+     *
+     * @param array<mixed> $document
+     * @param mixed        $raw
+     * @return array<mixed>
+     * @throws RenderException
+     */
+    protected function mergeRaw(array $document, mixed $raw): array
+    {
+        if ($raw === null || $raw === []) {
+            return $document;
+        }
+
+        if (! is_array($raw)) {
+            throw new RenderException(['raw: must be an array merged into the generated YAML.']);
+        }
+
+        $errors = [];
+        $merged = $this->mergeNode($document, $raw, 'raw', $errors);
+
+        if ($errors !== []) {
+            throw new RenderException($errors);
+        }
+
+        return $merged;
+    }
+
+    /**
+     * @param array<mixed> $base
+     * @param array<mixed> $override
+     * @param list<string> $errors
+     * @return array<mixed>
+     */
+    private function mergeNode(array $base, array $override, string $path, array &$errors): array
+    {
+        foreach ($override as $key => $value) {
+            $at = $path . '.' . $key;
+            $marker = null;
+            $target = $key;
+
+            if (is_string($key) && strlen($key) > 1 && str_ends_with($key, '+')) {
+                $marker = 'append';
+                $target = substr($key, 0, -1);
+            } elseif (is_string($key) && strlen($key) > 1 && str_starts_with($key, '+')) {
+                $marker = 'prepend';
+                $target = substr($key, 1);
+            }
+
+            if ($marker !== null) {
+                if (! is_array($value) || ! array_is_list($value)) {
+                    $errors[] = "{$at}: must be a list of items to {$marker}.";
+                    continue;
+                }
+
+                $existing = $base[$target] ?? [];
+                if (! is_array($existing) || ! array_is_list($existing)) {
+                    $errors[] = "{$at}: [{$target}] is not a list in the generated YAML, so items cannot be {$marker}ed to it.";
+                    continue;
+                }
+
+                $base[$target] = $marker === 'append' ? [...$existing, ...$value] : [...$value, ...$existing];
+                continue;
+            }
+
+            if ($value === null && array_key_exists($key, $base)) {
+                unset($base[$key]);
+                continue;
+            }
+
+            if (is_array($value) && $value !== [] && ! array_is_list($value)) {
+                $current = $base[$key] ?? null;
+                if ($current === null || (is_array($current) && ($current === [] || ! array_is_list($current)))) {
+                    $base[$key] = $this->mergeNode(is_array($current) ? $current : [], $value, $at, $errors);
+                    continue;
+                }
+            }
+
+            $base[$key] = $value;
+        }
+
+        return $base;
+    }
+
+    /**
+     * Report `raw` entries that name a job Slipway did not generate. An entry that is not a complete job
+     * is the classic mistake (a job was renamed or removed and its override stayed behind), so it is
+     * an error; a complete job is accepted with a warning.
+     *
+     * @param array<mixed> $document     The merged document.
+     * @param array<mixed> $rawJobs      The jobs part of `raw`.
+     * @param list<string> $generated    Job ids Slipway generated.
+     * @param callable(array<mixed>):list<string> $missing Keys a job lacks to be runnable.
+     * @param list<string> $errors
+     */
+    protected function checkRawJobs(array $document, array $rawJobs, array $generated, string $rawPath, callable $missing, array &$errors): void
+    {
+        foreach ($rawJobs as $id => $job) {
+            $id = (string) $id;
+            if (in_array($id, $generated, true) || ! array_key_exists($id, $document) || ! is_array($document[$id])) {
+                continue;
+            }
+
+            $lacks = $missing($document[$id]);
+            if ($lacks === []) {
+                $this->diagnose("{$this->label()}: {$rawPath}.{$id} adds a job that Slipway does not generate.");
+                continue;
+            }
+
+            $hints = $this->closest($id, $generated);
+            $errors[] = "{$rawPath}.{$id}: Slipway generates no job [{$id}], so this override creates a job without "
+                . implode(' or ', $lacks) . '. Generated jobs: ' . implode(', ', $generated) . '.'
+                . match (count($hints)) {
+                    0 => '',
+                    1 => " Did you mean [{$hints[0]}]?",
+                    default => ' Did you mean one of [' . implode(', ', $hints) . ']?',
+                };
+        }
+    }
+
+    /**
+     * Generated job ids the user probably meant: one close spelling, or else every job that shares a
+     * word with the given id (a job that was split, such as "quality" into "quality-pint" and
+     * "quality-larastan").
+     *
+     * @param list<string> $candidates
+     * @return list<string>
+     */
+    protected function closest(string $value, array $candidates): array
+    {
+        $best = null;
+        $bestDistance = PHP_INT_MAX;
+        foreach ($candidates as $candidate) {
+            $distance = levenshtein($value, $candidate);
+            if ($distance < $bestDistance) {
+                $best = $candidate;
+                $bestDistance = $distance;
+            }
+        }
+
+        if ($best !== null && $bestDistance <= max(2, intdiv(strlen($value), 4))) {
+            return [$best];
+        }
+
+        $words = array_filter(preg_split('/[^a-z0-9]+/', strtolower($value)) ?: [], static fn (string $w): bool => strlen($w) >= 3);
+        $related = [];
+        foreach ($candidates as $candidate) {
+            $theirs = preg_split('/[^a-z0-9]+/', strtolower($candidate)) ?: [];
+            if (array_intersect($words, $theirs) !== []) {
+                $related[] = $candidate;
+            }
+        }
+
+        return $related;
+    }
 
     /**
      * Env vars for a job: user env, then service connection settings.

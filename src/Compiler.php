@@ -10,12 +10,15 @@ use Throwable;
 use Usamamuneerchaudhary\Slipway\Config\ConfigException;
 use Usamamuneerchaudhary\Slipway\Config\Schema;
 use Usamamuneerchaudhary\Slipway\Contracts\Driver;
+use Usamamuneerchaudhary\Slipway\Contracts\ReportsDiagnostics;
 use Usamamuneerchaudhary\Slipway\Drivers\GitHubDriver;
+use Usamamuneerchaudhary\Slipway\Drivers\RenderException;
 use Usamamuneerchaudhary\Slipway\Model\Pipeline;
 use Usamamuneerchaudhary\Slipway\Model\Support;
 use Usamamuneerchaudhary\Slipway\Policies\PolicyEngine;
 use Usamamuneerchaudhary\Slipway\Security\SecretScanner;
 use Usamamuneerchaudhary\Slipway\Support\ActionPins;
+use Usamamuneerchaudhary\Slipway\Support\RequiredChecks;
 
 /**
  * config array -> validate -> neutral pipeline -> policies -> one YAML file per enabled driver.
@@ -69,6 +72,7 @@ final class Compiler
 
         $hash = $this->hash($normalized);
         $files = [];
+        $omitted = [];
 
         foreach ($normalized['drivers'] as $name => $driverConfig) {
             if (! $driverConfig['enabled']) {
@@ -82,12 +86,21 @@ final class Compiler
 
             $driver = $this->drivers->get($name);
 
-            [$capWarnings, $capErrors] = $this->checkCapabilities($driver, $pipeline, $normalized['strict']);
+            [$capWarnings, $capErrors, $left] = $this->checkCapabilities($driver, $pipeline, $normalized['strict']);
             $warnings = array_merge($warnings, $capWarnings);
             $errors = array_merge($errors, $capErrors);
+            $left !== [] && $omitted[$driver->label()] = $left;
 
             try {
                 $yaml = $driver->render($pipeline, $driverConfig);
+                if ($driver instanceof ReportsDiagnostics) {
+                    array_push($warnings, ...$driver->diagnostics());
+                }
+            } catch (RenderException $e) {
+                foreach ($e->errors as $message) {
+                    $errors[] = "drivers.{$name}: {$message}";
+                }
+                continue;
             } catch (InvalidArgumentException $e) {
                 $errors[] = "drivers.{$name}: " . $e->getMessage();
                 continue;
@@ -111,7 +124,7 @@ final class Compiler
                 $errors[] = 'Credential in generated output: ' . $finding;
             }
 
-            $files[$name] = new GeneratedFile($name, $path, $this->header($driver, $hash, $source, $normalized['artisan']) . $yaml);
+            $files[$name] = new GeneratedFile($name, $path, $this->header($driver, $hash, $source, $normalized['artisan'], $left) . $yaml);
         }
 
         if ($pipeline->tia !== null) {
@@ -165,7 +178,38 @@ final class Compiler
             throw new ConfigException($errors);
         }
 
-        return new CompileResult($pipeline, $files, $warnings, $hash);
+        return new CompileResult($pipeline, $files, array_values(array_unique($warnings)), $hash, $omitted);
+    }
+
+    /**
+     * GitHub status-check names that branch protection may still require but the new workflow no
+     * longer produces. Compares the committed workflow with the compiled one.
+     *
+     * @return array{removed:list<string>,added:list<string>}|null Null when nothing changed or the
+     *                                                             committed file cannot be read.
+     */
+    public function checkNameChanges(CompileResult $result, string $basePath): ?array
+    {
+        $file = $result->files['github'] ?? null;
+        if ($file === null) {
+            return null;
+        }
+
+        $target = $this->resolve($basePath, $file->path);
+        if (! is_file($target)) {
+            return null;
+        }
+
+        $before = RequiredChecks::fromWorkflow((string) file_get_contents($target));
+        $after = RequiredChecks::fromWorkflow($file->contents);
+        if ($before === null || $after === null) {
+            return null;
+        }
+
+        $removed = array_values(array_diff($before, $after));
+        $added = array_values(array_diff($after, $before));
+
+        return $removed === [] ? null : ['removed' => $removed, 'added' => $added];
     }
 
     /**
@@ -224,11 +268,12 @@ final class Compiler
 
     // ---------------------------------------------------------------------
 
-    /** @return array{0:list<string>,1:list<string>} [warnings, errors] */
+    /** @return array{0:list<string>,1:list<string>,2:list<string>} [warnings, errors, features left out] */
     private function checkCapabilities(Driver $driver, Pipeline $pipeline, bool $strict): array
     {
         $warnings = [];
         $errors = [];
+        $left = [];
         $capabilities = $driver->capabilities();
         $notes = $driver->notes();
 
@@ -244,22 +289,33 @@ final class Compiler
                     $errors[] = $message . ' (strict mode)';
                 } else {
                     $warnings[] = $message;
+                    $left[] = $feature->label();
                 }
             }
         }
 
-        return [$warnings, $errors];
+        return [$warnings, $errors, $left];
     }
 
-    private function header(Driver $driver, string $hash, string $source, string $artisan): string
+    /** @param list<string> $left Features this provider cannot express, left out because strict is false. */
+    private function header(Driver $driver, string $hash, string $source, string $artisan, array $left = []): string
     {
-        return implode("\n", [
+        $lines = [
             '# Generated by Slipway for ' . $driver->label() . '. DO NOT EDIT BY HAND.',
             "# Source: {$source} (config hash {$hash})",
             "# Regenerate with: {$artisan} slipway:compile",
-            '',
-            '',
-        ]);
+        ];
+
+        if ($left !== []) {
+            $lines[] = '#';
+            $lines[] = '# LEFT OUT: ' . $driver->label() . ' cannot express these, and strict is false:';
+            foreach ($left as $feature) {
+                $lines[] = '#   - ' . $feature;
+            }
+            $lines[] = "# Run \"{$artisan} slipway:drivers\" for details, or set 'strict' => true to make this an error.";
+        }
+
+        return implode("\n", [...$lines, '', '']);
     }
 
     /**

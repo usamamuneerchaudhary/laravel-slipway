@@ -23,6 +23,8 @@ use Usamamuneerchaudhary\Slipway\Support\Yaml;
  *   resource_class  CircleCI resource class applied to every job, e.g. "medium"
  *   context         list of CircleCI contexts applied to every job that uses a secret
  *   serial_deploys  serialise deploys per environment with "serial-group"; default true
+ *
+ * A stage or step `runner` with a `circleci` entry replaces `resource_class` for that job.
  */
 final class CircleCiDriver extends AbstractDriver
 {
@@ -94,6 +96,7 @@ SH;
 
     public function render(Pipeline $pipeline, array $options = []): string
     {
+        $this->beginRender();
         $o = $this->resolveOptions($options['options'] ?? []);
 
         $jobs = [];
@@ -112,7 +115,76 @@ SH;
             'workflows' => [$this->workflowName($pipeline) => $workflow],
         ];
 
-        return Yaml::dump($this->deepMerge($doc, $options['raw'] ?? []));
+        foreach ($pipeline->jobs as $job) {
+            if ($job->fullHistory) {
+                $this->diagnose('CircleCI: diff_only steps check every file on CircleCI, which does not tell a job the pull request\'s target branch.');
+            }
+        }
+
+        $raw = $options['raw'] ?? [];
+        $doc = $this->mergeRaw($doc, $raw);
+        $this->lint($doc, array_keys($jobs), is_array($raw) ? $raw : []);
+
+        return Yaml::dump($doc);
+    }
+
+    /**
+     * Structural checks on the final file, after `raw` was merged.
+     *
+     * @param array<string,mixed> $doc
+     * @param list<string>        $generated
+     * @param array<mixed>        $raw
+     * @throws RenderException
+     */
+    private function lint(array $doc, array $generated, array $raw): void
+    {
+        $errors = [];
+        $jobs = is_array($doc['jobs'] ?? null) ? $doc['jobs'] : [];
+        $missing = static function (array $job): array {
+            $lacks = [];
+            if (! isset($job['docker']) && ! isset($job['machine']) && ! isset($job['macos']) && ! isset($job['executor'])) {
+                $lacks[] = 'an executor (docker, machine, macos or executor)';
+            }
+            (! isset($job['steps']) || ! is_array($job['steps']) || $job['steps'] === []) && $lacks[] = 'steps';
+
+            return $lacks;
+        };
+
+        $rawJobs = is_array($raw['jobs'] ?? null) ? $raw['jobs'] : [];
+        $this->checkRawJobs($jobs, $rawJobs, $generated, 'raw.jobs', $missing, $errors);
+
+        foreach ($jobs as $id => $job) {
+            if (in_array((string) $id, $generated, true) && is_array($job) && $missing($job) !== []) {
+                $errors[] = "jobs.{$id}: has no " . implode(' or ', $missing($job)) . " after raw was merged. Check drivers.circleci.raw.jobs.{$id}.";
+            }
+        }
+
+        foreach (is_array($doc['workflows'] ?? null) ? $doc['workflows'] : [] as $name => $workflow) {
+            $entries = is_array($workflow) && is_array($workflow['jobs'] ?? null) ? $workflow['jobs'] : [];
+            $names = [];
+            foreach ($entries as $entry) {
+                $job = is_string($entry) ? $entry : (is_array($entry) ? (string) array_key_first($entry) : '');
+                $settings = is_array($entry) && is_array($entry[$job] ?? null) ? $entry[$job] : [];
+                $names[] = is_string($settings['name'] ?? null) ? $settings['name'] : $job;
+
+                if (($settings['type'] ?? null) !== 'approval' && ! str_contains($job, '/') && ! isset($jobs[$job])) {
+                    $errors[] = "workflows.{$name}: job [{$job}] is not defined under jobs.";
+                }
+            }
+
+            foreach ($entries as $entry) {
+                $job = is_array($entry) ? (string) array_key_first($entry) : null;
+                foreach ($job !== null && is_array($entry[$job] ?? null) && is_array($entry[$job]['requires'] ?? null) ? $entry[$job]['requires'] : [] as $required) {
+                    if (is_string($required) && ! in_array($required, $names, true)) {
+                        $errors[] = "workflows.{$name}.{$job}.requires: [{$required}] is not a job in this workflow.";
+                    }
+                }
+            }
+        }
+
+        if ($errors !== []) {
+            throw new RenderException($errors);
+        }
     }
 
     // ---------------------------------------------------------------------
@@ -183,23 +255,31 @@ SH;
         }
         $out['docker'] = $docker;
 
-        $o['resource_class'] !== null && $out['resource_class'] = $o['resource_class'];
+        $resourceClass = $job->runner['circleci'] ?? $o['resource_class'];
+        $resourceClass !== null && $out['resource_class'] = is_array($resourceClass) ? $resourceClass[0] : $resourceClass;
+        $job->isSharded() && $out['parallelism'] = $job->shards;
         $out['working_directory'] = self::WORKING_DIRECTORY;
 
         $env = $this->jobEnv($job, static fn (Service $s): string => '127.0.0.1');
+        if ($job->isSharded()) {
+            $env = ['SLIPWAY_SHARD_TOTAL' => (string) $job->shards] + $env;
+        }
         $env !== [] && $out['environment'] = $env;
 
         $steps = [];
 
         if ($job->consumesArtifact) {
             $steps[] = ['attach_workspace' => ['at' => '.']]; // deploy the build, not a fresh checkout
-        } else {
+        } elseif (! $job->gate) {
+            // The gate only reports, so it needs no code.
             $steps[] = $this->run('Install Git and SSH', $this->failFast(self::GIT_SETUP), $timeout);
             $steps[] = 'checkout';
         }
 
         foreach ($job->caches as $cache) {
-            $steps[] = ['restore_cache' => ['keys' => [$this->cacheKey($cache->name, $cache->keyFiles, $php, $hasPhp), $this->cacheKey($cache->name, [], $php, $hasPhp)]]];
+            $steps[] = ['restore_cache' => ['keys' => $cache->isPerCommit()
+                ? [$this->resultCacheKey($job, $cache->name, $php, $hasPhp, true), $this->resultCacheKey($job, $cache->name, $php, $hasPhp, false)]
+                : [$this->cacheKey($cache->name, $cache->keyFiles, $php, $hasPhp), $this->cacheKey($cache->name, [], $php, $hasPhp)]]];
         }
 
         $setup = $this->containerSetup($job, $hasPhp, $o['bootstrap']);
@@ -219,7 +299,7 @@ SH;
                 continue; // the artifact is handed over by persist_to_workspace / attach_workspace
             }
 
-            $command = $this->failFast($this->withPrelude(rtrim((string) $step->run, "\n")));
+            $command = $this->failFast($this->withPrelude(rtrim((string) $step->run, "\n"), $job));
 
             if ($step->runOn === 'success') {
                 $steps[] = $this->run($step->name, $command, $timeout, $step->env);
@@ -230,7 +310,9 @@ SH;
 
         foreach ($job->caches as $cache) {
             $steps[] = ['save_cache' => [
-                'key' => $this->cacheKey($cache->name, $cache->keyFiles, $php, $hasPhp),
+                'key' => $cache->isPerCommit()
+                    ? $this->resultCacheKey($job, $cache->name, $php, $hasPhp, true)
+                    : $this->cacheKey($cache->name, $cache->keyFiles, $php, $hasPhp),
                 'paths' => array_map($this->bareDir(...), $cache->paths),
             ]];
         }
@@ -259,9 +341,25 @@ SH;
     }
 
     /** Each CircleCI step is its own shell, so the SLIPWAY_* variables are defined where they are used. */
-    private function withPrelude(string $command): string
+    private function withPrelude(string $command, Job $job): string
     {
-        return str_contains($command, 'SLIPWAY_') ? self::PRELUDE . "\n" . $command : $command;
+        if (! str_contains($command, 'SLIPWAY_')) {
+            return $command;
+        }
+
+        // CircleCI numbers parallel containers from 0; Slipway shards from 1.
+        $shard = $job->isSharded() ? "\n" . 'export SLIPWAY_SHARD="$((CIRCLE_NODE_INDEX + 1))"' : '';
+
+        return self::PRELUDE . $shard . "\n" . $command;
+    }
+
+    /** Result caches: saved per commit, restored from the newest save for the same job (and shard). */
+    private function resultCacheKey(Job $job, string $name, ?string $php, bool $hasPhp, bool $withRevision): string
+    {
+        $key = rtrim($this->cacheKey($name, [], $php, $hasPhp), '-') . '-' . $job->id;
+        $job->isSharded() && $key .= '-{{ .Environment.CIRCLE_NODE_INDEX }}';
+
+        return $key . '-' . ($withRevision ? '{{ .Revision }}' : '');
     }
 
     /**

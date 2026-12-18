@@ -26,6 +26,8 @@ use Usamamuneerchaudhary\Slipway\Support\Yaml;
  *   bootstrap    list of shell lines that REPLACE the built-in PHP/Node bootstrap (e.g. [] when
  *                you supply a pre-built image)
  *   size         optional step size, "2x", "4x", ...
+ *
+ * A stage or step `runner` with a `bitbucket` entry replaces `size` for that job.
  */
 final class BitbucketDriver extends AbstractDriver
 {
@@ -75,8 +77,12 @@ final class BitbucketDriver extends AbstractDriver
         ];
     }
 
+    /** Caches Bitbucket defines itself; steps may use them without a definition. */
+    private const PREDEFINED_CACHES = ['composer', 'node', 'pip', 'maven', 'gradle', 'docker', 'dotnetcore', 'ivy2', 'sbt', 'cocoapods'];
+
     public function render(Pipeline $pipeline, array $options = []): string
     {
+        $this->beginRender();
         $o = $options['options'] ?? [];
         $this->assertOptions($o, ['image', 'shell_image', 'bootstrap', 'size']);
 
@@ -144,7 +150,64 @@ final class BitbucketDriver extends AbstractDriver
         $definitions !== [] && $doc['definitions'] = $definitions;
         $doc['pipelines'] = $pipelines;
 
-        return Yaml::dump($this->deepMerge($doc, $options['raw'] ?? []));
+        $doc = $this->mergeRaw($doc, $options['raw'] ?? []);
+        $this->lint($doc);
+
+        return Yaml::dump($doc);
+    }
+
+    /**
+     * Structural checks on the final file, after `raw` was merged: every step has a script and
+     * every cache or service it names is defined.
+     *
+     * @param array<string,mixed> $doc
+     * @throws RenderException
+     */
+    private function lint(array $doc): void
+    {
+        $errors = [];
+        $caches = array_keys(is_array($doc['definitions']['caches'] ?? null) ? $doc['definitions']['caches'] : []);
+        $services = array_keys(is_array($doc['definitions']['services'] ?? null) ? $doc['definitions']['services'] : []);
+
+        if (! is_array($doc['pipelines'] ?? null) || $doc['pipelines'] === []) {
+            throw new RenderException(['pipelines: missing after raw was merged.']);
+        }
+
+        $walk = function (mixed $node, string $path) use (&$walk, &$errors, $caches, $services): void {
+            if (! is_array($node)) {
+                return;
+            }
+
+            if (isset($node['step']) && is_array($node['step'])) {
+                $step = $node['step'];
+                $at = $path . ' (' . (is_string($step['name'] ?? null) ? $step['name'] : 'unnamed step') . ')';
+                $script = $step['script'] ?? null;
+                if (! is_array($script) || $script === []) {
+                    $errors[] = "{$at}: a step needs a non-empty \"script\".";
+                }
+                foreach (is_array($step['caches'] ?? null) ? $step['caches'] : [] as $cache) {
+                    if (is_string($cache) && ! in_array($cache, $caches, true) && ! in_array($cache, self::PREDEFINED_CACHES, true)) {
+                        $errors[] = "{$at}: cache [{$cache}] is not defined under definitions.caches.";
+                    }
+                }
+                foreach (is_array($step['services'] ?? null) ? $step['services'] : [] as $service) {
+                    if (is_string($service) && $service !== 'docker' && ! in_array($service, $services, true)) {
+                        $errors[] = "{$at}: service [{$service}] is not defined under definitions.services.";
+                    }
+                }
+
+                return;
+            }
+
+            foreach ($node as $key => $child) {
+                $walk($child, $path . '.' . $key);
+            }
+        };
+        $walk($doc['pipelines'], 'pipelines');
+
+        if ($errors !== []) {
+            throw new RenderException($errors);
+        }
     }
 
     // ---------------------------------------------------------------------
@@ -188,13 +251,14 @@ final class BitbucketDriver extends AbstractDriver
      */
     private function expand(Job $job, array &$ctx): array
     {
-        if (! $job->needsPhp()) {
-            return [$this->step($job, null, $ctx)];
-        }
+        $versions = $job->needsPhp() ? $job->phpVersions : [null];
+        $shards = $job->isSharded() ? $job->shardNumbers() : [null];
 
         $out = [];
-        foreach ($job->phpVersions as $version) {
-            $out[] = $this->step($job, $version, $ctx);
+        foreach ($versions as $version) {
+            foreach ($shards as $shard) {
+                $out[] = $this->step($job, $version, $ctx, $shard);
+            }
         }
 
         return $out;
@@ -204,17 +268,24 @@ final class BitbucketDriver extends AbstractDriver
      * @param array<string,mixed> $ctx
      * @return array<string,mixed>
      */
-    private function step(Job $job, ?string $php, array &$ctx): array
+    private function step(Job $job, ?string $php, array &$ctx, ?int $shard = null): array
     {
-        $title = $job->name . ($job->isMatrix() ? " (PHP {$php})" : '');
+        $parts = [];
+        $job->isMatrix() && $parts[] = "PHP {$php}";
+        $shard !== null && $parts[] = "{$shard}/{$job->shards}";
+        $title = $job->name . ($parts !== [] ? ' (' . implode(', ', $parts) . ')' : '');
         $step = ['name' => $title];
 
         $step['image'] = $php !== null ? str_replace('{php}', $php, $ctx['image']) : $ctx['shell_image'];
-        $ctx['size'] !== null && $step['size'] = $ctx['size'];
+        $size = $job->runner['bitbucket'] ?? $ctx['size'];
+        $size !== null && $step['size'] = is_array($size) ? $size[0] : $size;
         $step['max-time'] = $job->timeoutMinutes;
 
-        if ($job->consumesArtifact) {
+        if ($job->consumesArtifact || $job->gate) {
             $step['clone'] = ['enabled' => false];
+        } elseif ($job->fullHistory) {
+            // Diff-only steps compare against the pull request's destination branch.
+            $step['clone'] = ['depth' => 'full'];
         }
 
         if ($job->environment !== null) {
@@ -229,7 +300,13 @@ final class BitbucketDriver extends AbstractDriver
         $names = [];
         foreach ($job->caches as $cache) {
             $name = ! $this->cacheKeyedByPhp($cache->name) || $php === null ? $cache->name : $cache->name . '-php' . str_replace('.', '', $php);
-            $ctx['caches'][$name] = ['key' => ['files' => $cache->keyFiles], 'path' => $this->bareDir($cache->paths[0])];
+            if ($cache->isPerCommit()) {
+                // Result caches have no key file: Bitbucket keeps the first upload until it expires (a week).
+                $name .= '-' . $job->id;
+                $ctx['caches'][$name] = $this->bareDir($cache->paths[0]);
+            } else {
+                $ctx['caches'][$name] = ['key' => ['files' => $cache->keyFiles], 'path' => $this->bareDir($cache->paths[0])];
+            }
             $names[] = $name;
         }
         $names !== [] && $step['caches'] = $names;
@@ -256,8 +333,14 @@ final class BitbucketDriver extends AbstractDriver
         }
 
         $env = $this->jobEnv($job, static fn (Service $s): string => '127.0.0.1');
+        if ($shard !== null) {
+            $env = ['SLIPWAY_SHARD' => (string) $shard, 'SLIPWAY_SHARD_TOTAL' => (string) $job->shards] + $env;
+        }
         if ($env !== []) {
             $script[] = $this->shellExports($env);
+        }
+        if ($job->fullHistory) {
+            $script[] = 'export SLIPWAY_BASE_REF="${BITBUCKET_PR_DESTINATION_BRANCH:-}"';
         }
 
         $after = [];

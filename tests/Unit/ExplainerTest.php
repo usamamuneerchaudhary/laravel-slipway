@@ -76,4 +76,13 @@ final class ExplainerTest extends TestCase
         $this->assertStringStartsWith('| Feature | Bitbucket Pipelines | CircleCI | GitHub Actions | GitLab CI/CD |', $md);
         $this->assertStringContainsString('|---|---|---|---|---|', $md);
     }
+
+    public function test_it_says_which_jobs_load_a_coverage_driver(): void
+    {
+        $this->assertStringContainsString('Coverage: off in every PHP job (no coverage driver is loaded', $this->text(Fixture::minimal()));
+        $this->assertStringContainsString(
+            'Coverage: off in every PHP job except Test (pcov).',
+            $this->text(Fixture::minimal(['stages' => ['test' => ['pest' => ['coverage' => true]]]]))
+        );
+    }
 }

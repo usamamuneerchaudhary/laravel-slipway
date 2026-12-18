@@ -4,6 +4,9 @@ declare(strict_types=1);
 
 namespace Usamamuneerchaudhary\Slipway\Config;
 
+use InvalidArgumentException;
+use Usamamuneerchaudhary\Slipway\Support\ServiceCatalog;
+
 /**
  * Validates config/slipway.php and fills in defaults.
  *
@@ -12,6 +15,10 @@ namespace Usamamuneerchaudhary\Slipway\Config;
  * "did you mean" hint: typos are the most common configuration bug.
  *
  * The normalized output is a plain array consumed by PipelineBuilder.
+ *
+ * Settings added after 1.10 appear in the normalized array only when they differ from their
+ * default, so the config hash (and therefore every committed pipeline file) stays the same for a
+ * configuration that does not use them.
  */
 final class Schema
 {
@@ -26,12 +33,24 @@ final class Schema
 
     private const array TOP_KEYS = [
         'name', 'strict', 'guard', 'lockfile', 'artisan', 'drivers', 'php', 'extensions', 'node', 'bun', 'triggers', 'concurrency', 'timeouts',
-        'cache', 'env', 'stages', 'environments', 'artifact', 'policies', 'secrets', 'notifications', 'scan',
+        'cache', 'env', 'stages', 'environments', 'artifact', 'policies', 'secrets', 'notifications', 'scan', 'gate', 'services',
     ];
 
     private const array STAGE_OPTION_KEYS = [
-        'steps', 'parallel', 'matrix', 'php', 'on', 'timeout', 'services', 'env', 'extensions',
+        'steps', 'parallel', 'matrix', 'php', 'on', 'timeout', 'services', 'env', 'extensions', 'runner', 'shards', 'cache',
     ];
+
+    /** Keys an inline ['run' => ...] step accepts. */
+    public const array INLINE_STEP_KEYS = ['run', 'name', 'env', 'secrets', 'services', 'runner', 'cache'];
+
+    /** Keys every built-in or custom step accepts besides its own options; they configure the job it runs in. */
+    public const array JOB_KEYS = ['runner', 'cache'];
+
+    /** Name of the aggregate job when 'gate' => true. */
+    public const string DEFAULT_GATE_NAME = 'CI passed';
+
+    /** Stage (and job id) used by the gate. */
+    public const string GATE_STAGE = 'gate';
 
     private const array ENV_KEYS = ['branch', 'tag', 'after', 'approval', 'via', 'verify', 'rollback', 'options'];
 
@@ -65,7 +84,7 @@ final class Schema
             'triggers' => $this->triggers($config['triggers'] ?? []),
             'concurrency' => ['cancel_superseded' => $this->nestedBool($config, 'concurrency', 'cancel_superseded', true)],
             'timeouts' => ['default' => $this->timeout($config['timeouts']['default'] ?? 20, 'timeouts.default')],
-            'cache' => $this->bool($config, 'cache', 'cache', true),
+            'cache' => true,
             'env' => $this->envMap($config['env'] ?? [], 'env'),
             'stages' => $this->stages($config['stages'] ?? null),
             'environments' => $this->environments($config['environments'] ?? []),
@@ -75,6 +94,18 @@ final class Schema
             'notifications' => $this->notifications($config['notifications'] ?? []),
             'scan' => ['ignore' => $this->stringList($config['scan']['ignore'] ?? [], 'scan.ignore')],
         ];
+
+        $this->cache($config['cache'] ?? true, $out);
+
+        $gate = $this->gate($config['gate'] ?? null);
+        if ($gate !== null) {
+            $out['gate'] = $gate;
+        }
+
+        $services = $this->services($config['services'] ?? [], 'services');
+        if ($services !== []) {
+            $out['services'] = $services;
+        }
 
         $this->crossChecks($out);
 
@@ -149,6 +180,136 @@ final class Schema
         }
 
         return $out;
+    }
+
+    /**
+     * `cache` is a boolean (everything on or off) or a map: dependencies (Composer, npm, Bun),
+     * tools (PHPStan, Pint and Pest result caches) and paths (extra directories for every CI job).
+     *
+     * @param array<string,mixed> $out
+     */
+    private function cache(mixed $value, array &$out): void
+    {
+        if (is_bool($value)) {
+            $out['cache'] = $value;
+
+            return;
+        }
+
+        if (! is_array($value) || array_is_list($value)) {
+            $this->errors[] = 'cache: must be true, false, or a map such as [\'dependencies\' => true, \'tools\' => true, \'paths\' => [\'.phpstan-cache\']].';
+
+            return;
+        }
+
+        $this->checkKeys($value, ['dependencies', 'tools', 'paths'], 'cache');
+
+        $dependencies = $this->bool($value, 'dependencies', 'cache.dependencies', true);
+        $tools = $this->bool($value, 'tools', 'cache.tools', true);
+        $paths = $this->cachePaths($value['paths'] ?? [], 'cache.paths');
+
+        $out['cache'] = $dependencies;
+        if ($tools !== $dependencies) {
+            $out['cache_tools'] = $tools;
+        }
+        if ($paths !== []) {
+            $out['cache_paths'] = $paths;
+        }
+    }
+
+    /** @return list<string> */
+    private function cachePaths(mixed $value, string $path): array
+    {
+        $paths = $this->stringList($value, $path);
+        foreach ($paths as $i => $p) {
+            if (str_starts_with($p, '/') || str_starts_with($p, '~') || preg_match('#(^|/)\.\.(/|$)#', $p) === 1 || preg_match('/[\s\'"`$;&|<>*?\\\\]/', $p) === 1) {
+                $this->errors[] = "{$path}.{$i}: [{$p}] must be a relative path inside the project without spaces, globs or shell characters (GitLab can only cache paths inside the project).";
+            }
+        }
+
+        return $paths;
+    }
+
+    private function gate(mixed $value): ?string
+    {
+        if ($value === null || $value === false) {
+            return null;
+        }
+
+        if ($value === true) {
+            return self::DEFAULT_GATE_NAME;
+        }
+
+        if (! is_string($value) || trim($value) === '' || preg_match('/[\x00-\x1f]|\$\{\{/', $value) === 1) {
+            $this->errors[] = 'gate: must be true, false, or the job name to require in branch protection, e.g. \'CI passed\'.';
+
+            return null;
+        }
+
+        return $value;
+    }
+
+    /** @return array<string,array<string,mixed>> service alias => options */
+    private function services(mixed $value, string $path): array
+    {
+        try {
+            return ServiceCatalog::parse($value);
+        } catch (InvalidArgumentException $e) {
+            foreach (explode("\n", $e->getMessage()) as $message) {
+                $this->errors[] = "{$path}: {$message}.";
+            }
+
+            return [];
+        }
+    }
+
+    /**
+     * Which runner a job uses on each provider. A string or list is a GitHub Actions `runs-on`; a map
+     * names the value per driver: ['github' => 'ubuntu-latest-8-cores', 'gitlab' => ['saas-linux-medium-amd64'],
+     * 'circleci' => 'large', 'bitbucket' => '2x'].
+     *
+     * @return array<string,string|list<string>>
+     */
+    private function runner(mixed $value, string $path): array
+    {
+        if (is_string($value) || (is_array($value) && array_is_list($value) && $value !== [])) {
+            $value = ['github' => $value];
+        }
+
+        if (! is_array($value) || $value === []) {
+            $this->errors[] = "{$path}: must be a runner label, a list of labels, or a map of driver => runner such as ['github' => 'ubuntu-latest-8-cores', 'gitlab' => ['large']].";
+
+            return [];
+        }
+
+        $out = [];
+        foreach ($value as $driver => $runner) {
+            if (! is_string($driver) || preg_match('/^[a-z][a-z0-9_-]*$/D', $driver) !== 1) {
+                $this->errors[] = "{$path}: [{$driver}] must be a driver name such as github, gitlab, circleci or bitbucket.";
+                continue;
+            }
+
+            if (is_string($runner) && trim($runner) !== '' && preg_match('/[\x00-\x1f]/', $runner) !== 1) {
+                $out[$driver] = $runner;
+            } elseif (is_array($runner) && array_is_list($runner) && $runner !== []) {
+                $out[$driver] = $this->stringList($runner, "{$path}.{$driver}");
+            } else {
+                $this->errors[] = "{$path}.{$driver}: must be a non-empty string or list of strings.";
+            }
+        }
+
+        return $out;
+    }
+
+    private function shards(mixed $value, string $path): int
+    {
+        if (! is_int($value) || $value < 1 || $value > 256) {
+            $this->errors[] = "{$path}: must be an integer number of shards from 1 to 256.";
+
+            return 1;
+        }
+
+        return $value;
     }
 
     private function artisan(mixed $value): string
@@ -323,7 +484,7 @@ final class Schema
             if (is_int($key) && is_string($entry)) {
                 $out[] = ['kind' => 'ref', 'ref' => $entry, 'options' => []];
             } elseif (is_string($key) && is_array($entry)) {
-                $out[] = ['kind' => 'ref', 'ref' => $key, 'options' => $entry];
+                $out[] = $this->refEntry($key, $entry, $at);
             } elseif (is_string($key) && $entry === true) {
                 $out[] = ['kind' => 'ref', 'ref' => $key, 'options' => []];
             } elseif (is_int($key) && is_array($entry) && isset($entry['run'])) {
@@ -336,10 +497,36 @@ final class Schema
         return $out;
     }
 
+    /**
+     * "alias => [options]". The job-level keys (runner, cache paths) are taken out here so the step
+     * class only ever sees its own options.
+     *
+     * @param array<mixed> $options
+     * @return array<string,mixed>
+     */
+    private function refEntry(string $ref, array $options, string $path): array
+    {
+        $entry = ['kind' => 'ref', 'ref' => $ref];
+
+        if (array_key_exists('runner', $options)) {
+            $entry['runner'] = $this->runner($options['runner'], "{$path}.runner");
+            unset($options['runner']);
+        }
+
+        if (array_key_exists('cache', $options) && is_array($options['cache'])) {
+            $entry['cache'] = $this->cachePaths($options['cache'], "{$path}.cache");
+            unset($options['cache']);
+        }
+
+        $entry['options'] = $options;
+
+        return $entry;
+    }
+
     /** @return array<string,mixed> */
     private function inlineStep(array $entry, string $path): array
     {
-        $this->checkKeys($entry, ['run', 'name', 'env', 'secrets'], $path);
+        $this->checkKeys($entry, self::INLINE_STEP_KEYS, $path);
 
         $run = $entry['run'] ?? null;
         if (! is_string($run) || trim($run) === '') {
@@ -347,13 +534,27 @@ final class Schema
             $run = '';
         }
 
-        return [
+        $out = [
             'kind' => 'inline',
             'run' => $run,
             'name' => $this->string($entry, 'name', "{$path}.name", $this->firstLine($run)),
             'env' => $this->envMap($entry['env'] ?? [], "{$path}.env"),
             'secrets' => $this->secretNames($entry['secrets'] ?? [], "{$path}.secrets"),
         ];
+
+        if (array_key_exists('services', $entry)) {
+            $out['services'] = $this->services($entry['services'], "{$path}.services");
+        }
+
+        if (array_key_exists('runner', $entry)) {
+            $out['runner'] = $this->runner($entry['runner'], "{$path}.runner");
+        }
+
+        if (array_key_exists('cache', $entry)) {
+            $out['cache'] = $this->cachePaths($entry['cache'], "{$path}.cache");
+        }
+
+        return $out;
     }
 
     /** @return array<string,mixed> */
@@ -365,10 +566,36 @@ final class Schema
             'php' => null,
             'on' => null,
             'timeout' => null,
-            'services' => $this->stringList($options['services'] ?? [], "{$path}.services"),
+            'services' => [],
             'env' => $this->envMap($options['env'] ?? [], "{$path}.env"),
             'extensions' => isset($options['extensions']) ? $this->stringList($options['extensions'], "{$path}.extensions") : null,
         ];
+
+        // A plain list keeps its pre-1.11 normalized shape; options per service are kept beside it.
+        $services = $this->services($options['services'] ?? [], "{$path}.services");
+        $out['services'] = array_keys($services);
+        $serviceOptions = array_filter($services, static fn (array $o): bool => $o !== []);
+        if ($serviceOptions !== []) {
+            $out['service_options'] = $serviceOptions;
+        }
+
+        if (array_key_exists('runner', $options)) {
+            $out['runner'] = $this->runner($options['runner'], "{$path}.runner");
+        }
+
+        if (array_key_exists('shards', $options)) {
+            $shards = $this->shards($options['shards'], "{$path}.shards");
+            if ($shards > 1) {
+                $out['shards'] = $shards;
+            }
+        }
+
+        if (array_key_exists('cache', $options)) {
+            $cache = $this->cachePaths($options['cache'], "{$path}.cache");
+            if ($cache !== []) {
+                $out['cache'] = $cache;
+            }
+        }
 
         if (array_key_exists('php', $options)) {
             $php = $options['php'];
@@ -562,6 +789,10 @@ final class Schema
     /** @param array<string,mixed> $out */
     private function crossChecks(array $out): void
     {
+        if (isset($out['gate']) && isset($out['stages'][self::GATE_STAGE])) {
+            $this->errors[] = 'stages.' . self::GATE_STAGE . ': the stage name "' . self::GATE_STAGE . '" is used by the gate job. Rename the stage or turn the gate off.';
+        }
+
         $envs = $out['environments'];
         $names = array_keys($envs);
 

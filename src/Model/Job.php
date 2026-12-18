@@ -24,6 +24,13 @@ final class Job
      * @param list<string>|null     $tags          Tag pattern filter; null = all configured tag patterns.
      * @param list<string>          $artifactPaths Paths this job publishes as the build artifact.
      * @param array<string,string>  $env
+     * @param array<string,string|list<string>> $runner Driver name => runner for this job
+     *                                                  (GitHub runs-on, GitLab tags, CircleCI resource class, Bitbucket size).
+     * @param int                   $shards        Number of test shards; 1 = not sharded. Commands read
+     *                                             $SLIPWAY_SHARD (1-based) and $SLIPWAY_SHARD_TOTAL.
+     * @param bool                  $fullHistory   Check out the full git history and expose $SLIPWAY_BASE_REF
+     *                                             (the pull request's target branch) for diff-only steps.
+     * @param bool                  $gate          The aggregate job that fails when any CI job failed.
      */
     public function __construct(
         public readonly string $id,
@@ -48,12 +55,27 @@ final class Job
         public readonly array $artifactPaths = [],
         public readonly bool $consumesArtifact = false,
         public readonly array $env = [],
+        public readonly array $runner = [],
+        public readonly int $shards = 1,
+        public readonly bool $fullHistory = false,
+        public readonly bool $gate = false,
     ) {
     }
 
     public function isMatrix(): bool
     {
         return count($this->phpVersions) > 1;
+    }
+
+    public function isSharded(): bool
+    {
+        return $this->shards > 1;
+    }
+
+    /** @return list<int> 1-based shard numbers */
+    public function shardNumbers(): array
+    {
+        return range(1, max(1, $this->shards));
     }
 
     public function needsPhp(): bool

@@ -195,7 +195,7 @@ final class LocalPipelineScript
         $out = [];
         foreach ($pipeline->stages() as $stage => $jobs) {
             foreach ($jobs as $job) {
-                if (! $includeDeploy && $job->environment !== null) {
+                if ($job->gate || (! $includeDeploy && $job->environment !== null)) {
                     continue;
                 }
                 $out[$stage][] = $job;
@@ -619,8 +619,10 @@ SH;
             $envFlags .= ' -e ' . Shell::quote($key . '=' . $value);
         }
 
+        $tmpfs = $service->tmpfs && $service->dataDir !== null ? ' --tmpfs ' . Shell::quote($service->dataDir) : '';
+
         return 'echo "Starting ' . $service->name . ' (' . $image . ')..."' . "\n"
-            . 'docker run -d --name ' . $name . ' ' . $network . $envFlags . ' ' . Shell::quote($image) . ' >/dev/null';
+            . 'docker run -d --name ' . $name . ' ' . $network . $envFlags . $tmpfs . ' ' . Shell::quote($image) . ' >/dev/null';
     }
 
     /**
@@ -757,6 +759,10 @@ SH;
     private function jobEnv(Job $job, string $driver): array
     {
         $env = $job->env;
+        if ($job->isSharded()) {
+            // One local run covers the whole suite: shard 1 of 1.
+            $env = ['SLIPWAY_SHARD' => '1', 'SLIPWAY_SHARD_TOTAL' => '1'] + $env;
+        }
         foreach ($job->services as $service) {
             $host = $driver === 'gitlab' ? $service->name : '127.0.0.1';
             foreach ($service->appEnv as $name => $value) {

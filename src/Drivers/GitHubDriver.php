@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Usamamuneerchaudhary\Slipway\Drivers;
 
 use InvalidArgumentException;
+use Usamamuneerchaudhary\Slipway\Model\CacheDef;
 use Usamamuneerchaudhary\Slipway\Model\Feature;
 use Usamamuneerchaudhary\Slipway\Model\Job;
 use Usamamuneerchaudhary\Slipway\Model\Pipeline;
@@ -22,6 +23,8 @@ use Usamamuneerchaudhary\Slipway\Support\Yaml;
  *   permissions  workflow GITHUB_TOKEN permissions; default ['contents' => 'read'] (least privilege)
  *   pins         action name => ref (tag or full commit SHA) overriding the built-in defaults, e.g.
  *                ['actions/checkout' => '<40-char sha>']. Pinning to SHAs is recommended.
+ *
+ * A stage or step `runner` with a `github` entry replaces `runner` for that job.
  */
 final class GitHubDriver extends AbstractDriver
 {
@@ -37,6 +40,26 @@ final class GitHubDriver extends AbstractDriver
         'actions/upload-artifact' => 'v7',
         'actions/download-artifact' => 'v8',
         'shivammathur/setup-php' => 'v2',
+    ];
+
+    /**
+     * Expressions that are safe to hand to a shell: values GitHub or the repository's admins set,
+     * never the author of a pull request. They are moved into `env` and read as $SLIPWAY_<NAME>.
+     */
+    private const array SAFE_EXPRESSIONS = [
+        '/^matrix\.[A-Za-z0-9_-]+$/D',
+        '/^strategy\.(job-index|job-total)$/D',
+        '/^github\.(sha|run_id|run_number|run_attempt|workflow|job|event_name|repository|repository_id|repository_owner|server_url|api_url|graphql_url|ref_type|retention_days)$/D',
+        '/^runner\.(os|arch|temp|tool_cache)$/D',
+        '/^vars\.[A-Za-z_][A-Za-z0-9_]*$/D',
+    ];
+
+    /** Expressions whose value the author of a pull request (or of an issue, comment, branch) controls. */
+    private const array UNTRUSTED_EXPRESSIONS = [
+        '/^github\.event(\.|$)/',
+        '/^github\.head_ref$/D',
+        '/^inputs\./',
+        '/^github\.event_path$/D',
     ];
 
     /** @var array<string,string> */
@@ -85,6 +108,7 @@ final class GitHubDriver extends AbstractDriver
 
     public function render(Pipeline $pipeline, array $options = []): string
     {
+        $this->beginRender();
         $o = $this->loadPins($options);
 
         $runner = $this->stringOption($o, 'runner', 'ubuntu-latest');
@@ -109,14 +133,112 @@ final class GitHubDriver extends AbstractDriver
         }
 
         $jobs = [];
+        $errors = [];
         foreach ($pipeline->jobs as $job) {
-            $jobs[$job->id] = $this->job($job, $pipeline, $runner);
+            try {
+                $jobs[$job->id] = $this->job($job, $pipeline, $runner);
+            } catch (RenderException $e) {
+                array_push($errors, ...$e->errors);
+            }
+        }
+        if ($errors !== []) {
+            throw new RenderException(array_values(array_unique($errors)));
         }
         $workflow['jobs'] = $jobs;
 
-        $workflow = $this->deepMerge($workflow, $options['raw'] ?? []);
+        $raw = $options['raw'] ?? [];
+        $workflow = $this->mergeRaw($workflow, $raw);
+        $this->lint($workflow, array_keys($jobs), is_array($raw) ? $raw : []);
 
         return Yaml::dump($workflow);
+    }
+
+    /**
+     * The status-check name GitHub shows for one job (one matrix entry of it). Branch protection
+     * requires checks by this name.
+     */
+    public static function checkName(Job $job, ?string $php = null, ?int $shard = null): string
+    {
+        return self::displayName($job, $php ?? '${{ matrix.php }}', $shard === null ? '${{ matrix.shard }}' : (string) $shard);
+    }
+
+    private static function displayName(Job $job, string $php, string $shard): string
+    {
+        $parts = [];
+        $job->isMatrix() && $parts[] = 'PHP ' . $php;
+        $job->isSharded() && $parts[] = $shard . '/' . $job->shards;
+
+        return $parts === [] ? $job->name : $job->name . ' (' . implode(', ', $parts) . ')';
+    }
+
+    /**
+     * Structural checks on the final workflow, after `raw` was merged: catches what GitHub would
+     * only reject after the push (a job without runs-on or steps, needs on a job that does not exist).
+     *
+     * @param array<string,mixed> $workflow
+     * @param list<string>        $generated
+     * @param array<mixed>        $raw
+     * @throws RenderException
+     */
+    private function lint(array $workflow, array $generated, array $raw): void
+    {
+        $errors = [];
+        $jobs = $workflow['jobs'] ?? null;
+
+        if (! is_array($jobs) || $jobs === [] || array_is_list($jobs)) {
+            throw new RenderException(['jobs: the workflow has no jobs map after raw was merged.']);
+        }
+
+        $missing = static function (array $job): array {
+            if (isset($job['uses'])) {
+                return []; // a reusable workflow call has neither runs-on nor steps
+            }
+
+            $lacks = [];
+            (! isset($job['runs-on']) || $job['runs-on'] === '' || $job['runs-on'] === []) && $lacks[] = 'runs-on';
+            (! isset($job['steps']) || ! is_array($job['steps']) || $job['steps'] === []) && $lacks[] = 'steps';
+
+            return $lacks;
+        };
+
+        $rawJobs = is_array($raw['jobs'] ?? null) ? $raw['jobs'] : [];
+        $this->checkRawJobs($jobs, $rawJobs, $generated, 'raw.jobs', $missing, $errors);
+
+        $ids = array_map('strval', array_keys($jobs));
+        foreach ($jobs as $id => $job) {
+            $at = in_array((string) $id, $generated, true) ? "jobs.{$id}" : "raw.jobs.{$id}";
+
+            if (! is_array($job)) {
+                $errors[] = "{$at}: must be a map.";
+                continue;
+            }
+
+            if (in_array((string) $id, $generated, true)) {
+                $lacks = $missing($job);
+                if ($lacks !== []) {
+                    $errors[] = "{$at}: has no " . implode(' or ', $lacks) . " after raw was merged. Check drivers.github.raw.jobs.{$id}.";
+                }
+            }
+
+            foreach (is_array($job['steps'] ?? null) ? $job['steps'] : [] as $i => $step) {
+                if (! is_array($step) || (! isset($step['run']) && ! isset($step['uses']))) {
+                    $errors[] = "{$at}.steps.{$i}: a step needs \"run\" or \"uses\".";
+                }
+            }
+
+            $needs = $job['needs'] ?? [];
+            foreach (is_array($needs) ? $needs : [$needs] as $need) {
+                if (! is_string($need) || ! in_array($need, $ids, true)) {
+                    $errors[] = "{$at}.needs: [" . (is_scalar($need) ? $need : get_debug_type($need)) . '] is not a job in this workflow. Jobs: ' . implode(', ', $ids) . '.';
+                } elseif ($need === (string) $id) {
+                    $errors[] = "{$at}.needs: a job cannot need itself.";
+                }
+            }
+        }
+
+        if ($errors !== []) {
+            throw new RenderException($errors);
+        }
     }
 
     /**
@@ -247,11 +369,15 @@ final class GitHubDriver extends AbstractDriver
         }
 
         $condition = $this->condition($job, $pipeline);
-        if ($condition !== null) {
+        if ($job->gate) {
+            // always(): the gate must report a failure when a job it needs failed or was cancelled.
+            // A skipped required check counts as passing, so the gate must never be skipped.
+            $out['if'] = $condition === null ? 'always()' : "always() && ({$condition})";
+        } elseif ($condition !== null) {
             $out['if'] = $condition;
         }
 
-        $out['runs-on'] = $runner;
+        $out['runs-on'] = $job->runner['github'] ?? $runner;
         $out['timeout-minutes'] = $job->timeoutMinutes;
 
         if ($job->environment !== null) {
@@ -260,8 +386,11 @@ final class GitHubDriver extends AbstractDriver
             $out['concurrency'] = ['group' => 'slipway-deploy-' . $job->environment, 'cancel-in-progress' => false];
         }
 
-        if ($job->isMatrix()) {
-            $out['strategy'] = ['fail-fast' => false, 'matrix' => ['php' => $job->phpVersions]];
+        if ($job->isMatrix() || $job->isSharded()) {
+            $matrix = [];
+            $job->isMatrix() && $matrix['php'] = $job->phpVersions;
+            $job->isSharded() && $matrix['shard'] = $job->shardNumbers();
+            $out['strategy'] = ['fail-fast' => false, 'matrix' => $matrix];
         }
 
         if ($job->services !== []) {
@@ -271,10 +400,15 @@ final class GitHubDriver extends AbstractDriver
             }
         }
 
-        $env = array_merge(
-            $this->slipwayEnv(),
-            $this->jobEnv($job, static fn (Service $s): string => '127.0.0.1')
-        );
+        $env = $this->slipwayEnv();
+        if ($job->isSharded()) {
+            $env['SLIPWAY_SHARD'] = '${{ matrix.shard }}';
+            $env['SLIPWAY_SHARD_TOTAL'] = (string) $job->shards;
+        }
+        if ($job->fullHistory) {
+            $env['SLIPWAY_BASE_REF'] = '${{ github.base_ref }}';
+        }
+        $env = array_merge($env, $this->jobEnv($job, static fn (Service $s): string => '127.0.0.1'));
         $out['env'] = $env;
 
         $out['steps'] = $this->steps($job);
@@ -284,7 +418,7 @@ final class GitHubDriver extends AbstractDriver
 
     private function jobName(Job $job): string
     {
-        return $job->isMatrix() ? $job->name . ' (PHP ${{ matrix.php }})' : $job->name;
+        return self::displayName($job, '${{ matrix.php }}', '${{ matrix.shard }}');
     }
 
     /** @return array<string,string> */
@@ -311,9 +445,14 @@ final class GitHubDriver extends AbstractDriver
             $def['ports'] = array_map(static fn (int $p): string => "{$p}:{$p}", $service->ports);
         }
 
+        $flags = [];
         if ($service->healthCmd !== null) {
-            $def['options'] = '--health-cmd="' . $service->healthCmd . '" --health-interval=10s --health-timeout=5s --health-retries=10';
+            $flags[] = '--health-cmd="' . $service->healthCmd . '" --health-interval=10s --health-timeout=5s --health-retries=10';
         }
+        if ($service->tmpfs && $service->dataDir !== null) {
+            $flags[] = '--tmpfs ' . $service->dataDir;
+        }
+        $flags !== [] && $def['options'] = implode(' ', $flags);
 
         return $def;
     }
@@ -323,13 +462,35 @@ final class GitHubDriver extends AbstractDriver
     {
         $steps = [];
         $phpRef = $job->isMatrix() ? '${{ matrix.php }}' : ($job->phpVersions[0] ?? '');
-        $needsCheckout = ! $job->consumesArtifact;
+        $needsCheckout = ! $job->consumesArtifact && ! $job->gate;
+
+        if ($job->gate) {
+            $steps[] = [
+                'name' => 'Check the result of every job',
+                'env' => ['SLIPWAY_RESULTS' => "\${{ join(needs.*.result, ' ') }}"],
+                'run' => <<<'SH'
+echo "Job results: $SLIPWAY_RESULTS"
+for result in $SLIPWAY_RESULTS; do
+  case "$result" in
+    failure|cancelled)
+      echo "At least one job failed or was cancelled." >&2
+      exit 1
+      ;;
+  esac
+done
+
+SH,
+            ];
+        }
 
         if ($needsCheckout) {
+            $with = ['persist-credentials' => false];
+            // Diff-only steps compare against the pull request's target branch, which a shallow clone lacks.
+            $job->fullHistory && $with['fetch-depth'] = 0;
             $steps[] = [
                 'name' => 'Check out code',
                 'uses' => $this->action('actions/checkout'),
-                'with' => ['persist-credentials' => false],
+                'with' => $with,
             ];
         }
 
@@ -361,8 +522,26 @@ final class GitHubDriver extends AbstractDriver
         }
 
         foreach ($job->caches as $cache) {
-            $files = implode("', '", $cache->keyFiles);
             $phpPart = $this->cacheKeyedByPhp($cache->name) && $job->needsPhp() ? '-php-' . $phpRef : '';
+
+            if ($cache->isPerCommit()) {
+                // Saved for every commit, restored from the newest earlier save. The job id and shard
+                // keep parallel jobs from racing for the same key.
+                $shardPart = $job->isSharded() ? '-${{ matrix.shard }}' : '';
+                $prefix = "{$cache->name}-\${{ runner.os }}{$phpPart}-{$job->id}{$shardPart}-";
+                $steps[] = [
+                    'name' => 'Cache ' . $this->cacheLabel($cache),
+                    'uses' => $this->action('actions/cache'),
+                    'with' => [
+                        'path' => implode("\n", $cache->paths),
+                        'key' => $prefix . '${{ github.sha }}',
+                        'restore-keys' => $prefix,
+                    ],
+                ];
+                continue;
+            }
+
+            $files = implode("', '", $cache->keyFiles);
             $prefix = "{$cache->name}-\${{ runner.os }}{$phpPart}-";
             $steps[] = [
                 'name' => 'Cache ' . $cache->name . ' dependencies',
@@ -406,7 +585,7 @@ final class GitHubDriver extends AbstractDriver
             ];
         }
 
-        $this->assertNoExpressions($step);
+        [$run, $expressionEnv] = $this->moveExpressions($step);
 
         $out = ['name' => $step->name];
 
@@ -416,7 +595,7 @@ final class GitHubDriver extends AbstractDriver
             $out['if'] = 'always()';
         }
 
-        $env = $step->env;
+        $env = array_merge($step->env, $expressionEnv);
         foreach ($step->secrets as $secret) {
             $env[$secret] = '${{ secrets.' . $secret . ' }}';
         }
@@ -424,9 +603,71 @@ final class GitHubDriver extends AbstractDriver
             $out['env'] = $env;
         }
 
-        $out['run'] = rtrim((string) $step->run, "\n") . "\n";
+        $out['run'] = rtrim($run, "\n") . "\n";
 
         return $out;
+    }
+
+    /**
+     * GitHub pastes `${{ }}` values into the script before the shell runs it, so a value an attacker
+     * controls becomes shell code. Safe values (matrix.*, github.sha, ...) are moved into `env` and read
+     * as $SLIPWAY_<NAME>; secrets and untrusted values are rejected with what to do instead.
+     *
+     * @return array{0:string,1:array<string,string>} The command and the env it now needs.
+     * @throws RenderException
+     */
+    private function moveExpressions(Step $step): array
+    {
+        $run = (string) $step->run;
+        if (! str_contains($run, '${{')) {
+            return [$run, []];
+        }
+
+        $env = [];
+        $errors = [];
+        $run = (string) preg_replace_callback('/\$\{\{\s*(.*?)\s*\}\}/s', function (array $m) use ($step, &$env, &$errors): string {
+            $expression = $m[1];
+
+            if (preg_match('/^secrets\.([A-Za-z_][A-Za-z0-9_]*)$/D', $expression, $secret) === 1) {
+                $errors[] = "Step [{$step->name}] reads a secret through the expression \"\${{ {$expression} }}\". Add '{$secret[1]}' to the step's \"secrets\" and read it as \${$secret[1]}.";
+
+                return $m[0];
+            }
+
+            foreach (self::UNTRUSTED_EXPRESSIONS as $pattern) {
+                if (preg_match($pattern, $expression) === 1) {
+                    $errors[] = "Step [{$step->name}] uses the expression \"\${{ {$expression} }}\" in its command. Whoever opens a pull request can set that value, and GitHub would paste it into the script (script injection). "
+                        . "Put it in the stage \"env\", e.g. 'env' => ['VALUE' => '\${{ {$expression} }}'], and read \"\$VALUE\" (quoted) in the command.";
+
+                    return $m[0];
+                }
+            }
+
+            foreach (self::SAFE_EXPRESSIONS as $pattern) {
+                if (preg_match($pattern, $expression) === 1) {
+                    $name = 'SLIPWAY_' . strtoupper(trim((string) preg_replace('/[^A-Za-z0-9]+/', '_', $expression), '_'));
+                    $env[$name] = '${{ ' . $expression . ' }}';
+
+                    return '${' . $name . '}';
+                }
+            }
+
+            $errors[] = "Step [{$step->name}] uses the expression \"\${{ {$expression} }}\" in its command. Set it as a job variable in the stage \"env\" "
+                . "(e.g. 'env' => ['VALUE' => '\${{ {$expression} }}']) and read \$VALUE instead. Only matrix.*, strategy.*, vars.* and fixed github.* values such as github.sha and github.run_id are moved there automatically.";
+
+            return $m[0];
+        }, $run);
+
+        if ($errors !== []) {
+            throw new RenderException($errors);
+        }
+
+        return [$run, $env];
+    }
+
+    private function cacheLabel(CacheDef $cache): string
+    {
+        return str_starts_with($cache->name, 'path-') ? implode(', ', $cache->paths) : $cache->name . ' results';
     }
 
     private function action(string $name): string

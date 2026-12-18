@@ -3,6 +3,56 @@
 All notable changes are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and the project follows [Semantic Versioning](https://semver.org/).
 
+## [1.11] - 2026-12-18
+
+Run `slipway:compile` once after upgrading and commit the result. Built-in tool result caches are on by default, so
+jobs that run Pint, Larastan, Pest or PHPUnit gain a cache step and cache flags, and a provider file that leaves a
+feature out gains a header comment saying so. Configurations keep their config hash. Pint 1.15 or later is needed for
+its cache; set `'cache' => ['tools' => false]` to keep the previous commands. The caches live in `.slipway-cache/`:
+add it to `.gitignore` if you run the CI commands on your machine.
+
+### Added
+
+- `raw` overrides can remove and extend: `'key' => null` removes a generated key, `'steps+' => [...]` appends to a
+  generated list and `'+steps' => [...]` prepends to it.
+- The final YAML is checked before it is written, after `raw` is merged. A `raw` entry for a job id Slipway does not
+  generate fails compilation unless it is a complete job, naming the generated jobs and the likely match. GitHub jobs
+  need `runs-on` and `steps` and valid `needs`; GitLab jobs need a `script` and a listed `stage`; Bitbucket steps need a
+  `script` and defined caches and services; CircleCI jobs need an executor and `steps`, and workflow `requires` must exist.
+- `slipway:check` runs actionlint on the generated GitHub workflows when it is installed (`--no-actionlint` skips it).
+- Test sharding: `'pest' => ['shards' => 3]`, or `'shards' => 3` on a stage for your own commands. Jobs are named
+  `Test (1/3)`, and `Test (PHP 8.4, 1/3)` in a PHP matrix. GitHub gets a matrix, GitLab `parallel:matrix`, Bitbucket one
+  parallel step per shard and CircleCI `parallelism`. Commands read `$SLIPWAY_SHARD` and `$SLIPWAY_SHARD_TOTAL`.
+- `'pest' => ['parallel' => 4]` runs four processes (`--processes=4`).
+- `'gate' => 'CI passed'` (or `true`) adds one job that needs every CI job and fails if any of them failed or was
+  cancelled, so branch protection can require a single stable check. Deploy jobs are not part of it.
+- `slipway:compile` warns when GitHub check names change and lists the required status checks to update.
+- Inline `run` steps accept `services`, `runner` and `cache`. Every step accepts `runner` and `cache` for the job it runs in.
+- Service options: `'services' => ['mysql' => ['version' => '8.0', 'tmpfs' => true]]` on a step, a stage or the top level
+  (defaults for every job). `image` replaces the whole image. `tmpfs` keeps the health check and applies on GitHub
+  Actions and local runs.
+- `runner` on a stage or step: a GitHub `runs-on` label, or a map per provider (GitHub `runs-on`, GitLab `tags`,
+  CircleCI `resource_class`, Bitbucket `size`).
+- Result caches for Larastan (PHPStan `tmpDir`, or `tmp_dir` when your config sets one), Pint (`--cache-file`) and
+  Pest/PHPUnit (`--cache-directory`), kept per job, shard and commit. `cache` also takes a map:
+  `['dependencies' => true, 'tools' => true, 'paths' => [...]]`; stages and steps take `cache` paths too.
+- `diff_only` on Pint and Larastan checks only the PHP files a pull request changes, with the full history fetched
+  (GitHub `fetch-depth: 0`, GitLab `GIT_DEPTH: 0`, Bitbucket `clone.depth: full`).
+- `slipway:explain` says which jobs load a coverage driver, and shows shards, runners, caches and the gate.
+- Features left out because `strict` is false are listed in a box at the end of `slipway:compile` and in a header
+  comment of the provider's file.
+- `Contracts\CachesResults` and `Contracts\ReportsDiagnostics` for custom steps and drivers.
+- Documentation: inline steps and step keys, raw overrides and job ids, provider behaviour for concurrency and
+  caches, Pest TIA in CI, and a "Speed up CI" guide.
+
+### Changed
+
+- `${{ }}` in a GitHub `run` command: safe values (`matrix.*`, `strategy.*`, `vars.*`, `github.sha`, `github.run_id` and
+  other fixed `github.*` values) are moved into the step's `env` and read as `$SLIPWAY_<NAME>`. Secrets, untrusted values
+  (`github.event.*`, `github.head_ref`, `inputs.*`) and anything else are still rejected, each with what to do instead.
+  Other providers warn that they do not evaluate `${{ }}`.
+- `'key' => null` in `raw` now removes a key that the generated YAML has. It still adds `key: null` when it does not.
+
 ## [1.10] - 2026-11-18
 
 Run `slipway:compile` once after upgrading and commit the result. The GitHub Actions output changes,

@@ -389,4 +389,16 @@ final class CompilerTest extends TestCase
         $this->assertStringNotContainsString('npx vite build', implode("\n", $scripted->warnings));
         $this->assertStringContainsString('npm run assets', $scripted->files['github']->contents);
     }
+
+    public function test_features_left_out_with_strict_off_are_listed_in_the_file_header(): void
+    {
+        $result = Fixture::compile(Fixture::minimal(['drivers' => ['github' => true, 'bitbucket' => true]]));
+
+        $this->assertSame(['Bitbucket Pipelines' => ['Cancel superseded runs']], $result->omitted);
+        $this->assertStringContainsString(
+            "# Regenerate with: php artisan slipway:compile\n#\n# LEFT OUT: Bitbucket Pipelines cannot express these, and strict is false:\n#   - Cancel superseded runs\n",
+            $result->files['bitbucket']->contents
+        );
+        $this->assertStringNotContainsString('LEFT OUT', $result->files['github']->contents);
+    }
 }

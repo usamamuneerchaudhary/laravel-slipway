@@ -24,9 +24,18 @@ use Usamamuneerchaudhary\Slipway\Support\Yaml;
  *   shell_image  image for shell-only jobs (deploys); default "alpine:3.22"
  *   bootstrap    list of shell lines that REPLACE the built-in PHP/Node bootstrap
  *   tags         list of runner tags applied to every job
+ *
+ * A stage or step `runner` with a `gitlab` entry replaces `tags` for that job.
  */
 final class GitLabDriver extends AbstractDriver
 {
+    /** Keys that make a top-level entry a job in GitLab's eyes. */
+    private const JOB_KEYWORDS = [
+        'stage', 'image', 'script', 'before_script', 'after_script', 'needs', 'rules', 'variables', 'services',
+        'cache', 'artifacts', 'tags', 'when', 'parallel', 'timeout', 'extends', 'environment', 'trigger', 'run',
+        'allow_failure', 'interruptible', 'resource_group', 'dependencies', 'retry', 'only', 'except',
+    ];
+
     /** Top-level keywords that cannot be used as job names. */
     private const RESERVED = [
         'image', 'services', 'stages', 'types', 'before_script', 'after_script', 'variables',
@@ -79,6 +88,7 @@ final class GitLabDriver extends AbstractDriver
 
     public function render(Pipeline $pipeline, array $options = []): string
     {
+        $this->beginRender();
         $o = $options['options'] ?? [];
         $this->assertOptions($o, ['image', 'shell_image', 'bootstrap', 'tags']);
 
@@ -114,7 +124,66 @@ final class GitLabDriver extends AbstractDriver
             $doc[$job->id] = $this->job($job, $pipeline, $image, $shellImage, $bootstrap, $tags);
         }
 
-        return Yaml::dump($this->deepMerge($doc, $options['raw'] ?? []));
+        $raw = $options['raw'] ?? [];
+        $doc = $this->mergeRaw($doc, $raw);
+        $this->lint($doc, array_map(static fn (Job $j): string => $j->id, $pipeline->jobs), is_array($raw) ? $raw : []);
+
+        return Yaml::dump($doc);
+    }
+
+    /**
+     * Structural checks on the final file, after `raw` was merged.
+     *
+     * @param array<string,mixed> $doc
+     * @param list<string>        $generated
+     * @param array<mixed>        $raw
+     * @throws RenderException
+     */
+    private function lint(array $doc, array $generated, array $raw): void
+    {
+        $errors = [];
+        $stages = is_array($doc['stages'] ?? null) ? $doc['stages'] : [];
+        $isJob = static fn (string $key, mixed $value): bool => ! in_array($key, self::RESERVED, true)
+            && ! str_starts_with($key, '.')
+            && is_array($value)
+            && (in_array($key, $generated, true) || array_intersect(array_keys($value), self::JOB_KEYWORDS) !== []);
+        $missing = static fn (array $job): array => isset($job['script']) || isset($job['trigger']) || isset($job['extends']) || isset($job['run'])
+            ? []
+            : ['script'];
+
+        $jobs = [];
+        foreach ($doc as $key => $value) {
+            if ($isJob((string) $key, $value)) {
+                $jobs[(string) $key] = $value;
+            }
+        }
+
+        $rawJobs = array_filter($raw, static fn (mixed $v, mixed $k): bool => $isJob((string) $k, $v), ARRAY_FILTER_USE_BOTH);
+        $this->checkRawJobs($jobs, $rawJobs, $generated, 'raw', $missing, $errors);
+
+        foreach ($jobs as $id => $job) {
+            $at = in_array($id, $generated, true) ? $id : "raw.{$id}";
+
+            if (in_array($id, $generated, true) && $missing($job) !== []) {
+                $errors[] = "{$at}: has no script after raw was merged. Check drivers.gitlab.raw.{$id}.";
+            }
+
+            $stage = $job['stage'] ?? null;
+            if (is_string($stage) && $stages !== [] && ! in_array($stage, $stages, true) && ! in_array($stage, ['.pre', '.post'], true)) {
+                $errors[] = "{$at}.stage: [{$stage}] is not listed under stages (" . implode(', ', $stages) . ').';
+            }
+
+            foreach (is_array($job['needs'] ?? null) ? $job['needs'] : [] as $need) {
+                $name = is_array($need) ? ($need['job'] ?? null) : $need;
+                if (is_string($name) && ! isset($jobs[$name])) {
+                    $errors[] = "{$at}.needs: [{$name}] is not a job in this file.";
+                }
+            }
+        }
+
+        if ($errors !== []) {
+            throw new RenderException($errors);
+        }
     }
 
     // ---------------------------------------------------------------------
@@ -144,6 +213,9 @@ final class GitLabDriver extends AbstractDriver
         $out = ['stage' => $job->stage];
 
         $out['image'] = $hasPhp ? str_replace('{php}', $job->isMatrix() ? '$PHP_VERSION' : $job->phpVersions[0], $image) : $shellImage;
+        if (isset($job->runner['gitlab'])) {
+            $tags = (array) $job->runner['gitlab'];
+        }
         $tags !== [] && $out['tags'] = $tags;
         $out['timeout'] = $job->timeoutMinutes . 'm';
 
@@ -158,8 +230,11 @@ final class GitLabDriver extends AbstractDriver
             $out['allow_failure'] = false; // block the pipeline at the gate instead of skipping past it
         }
 
-        if ($job->isMatrix()) {
-            $out['parallel'] = ['matrix' => [['PHP_VERSION' => $job->phpVersions]]];
+        if ($job->isMatrix() || $job->isSharded()) {
+            $axes = [];
+            $job->isMatrix() && $axes['PHP_VERSION'] = $job->phpVersions;
+            $job->isSharded() && $axes['SLIPWAY_SHARD'] = array_map('strval', $job->shardNumbers());
+            $out['parallel'] = ['matrix' => [$axes]];
         }
 
         if ($job->environment !== null) {
@@ -167,8 +242,18 @@ final class GitLabDriver extends AbstractDriver
             $out['resource_group'] = $job->environment; // one deploy per environment at a time
         }
 
-        if ($job->consumesArtifact) {
-            $out['variables']['GIT_STRATEGY'] = 'none'; // deploy the artifact, not a fresh checkout
+        if ($job->consumesArtifact || $job->gate) {
+            $out['variables']['GIT_STRATEGY'] = 'none'; // deploy the artifact (or just report), not a fresh checkout
+        }
+
+        if ($job->isSharded()) {
+            $out['variables']['SLIPWAY_SHARD_TOTAL'] = (string) $job->shards;
+        }
+
+        if ($job->fullHistory) {
+            // Diff-only steps compare against the merge request's target branch.
+            $out['variables']['GIT_DEPTH'] = '0';
+            $out['variables']['SLIPWAY_BASE_REF'] = '$CI_MERGE_REQUEST_TARGET_BRANCH_NAME';
         }
 
         $env = $this->jobEnv($job, static fn (Service $s): string => $s->name);
@@ -190,6 +275,13 @@ final class GitLabDriver extends AbstractDriver
             $prefix = ! $this->cacheKeyedByPhp($cache->name) || ! $hasPhp
                 ? $cache->name
                 : $cache->name . '-php' . ($job->isMatrix() ? '$PHP_VERSION' : $job->phpVersions[0]);
+
+            if ($cache->isPerCommit()) {
+                // One cache per job (and shard), overwritten by each successful run.
+                $caches[] = ['key' => $prefix . '-' . $job->id . ($job->isSharded() ? '-$SLIPWAY_SHARD' : ''), 'paths' => $cache->paths];
+                continue;
+            }
+
             $caches[] = ['key' => ['files' => $cache->keyFiles, 'prefix' => $prefix], 'paths' => $cache->paths];
         }
         $caches !== [] && $out['cache'] = $caches;

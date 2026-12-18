@@ -10,6 +10,7 @@
 /.gitattributes export-ignore
 /.gitignore export-ignore
 /CONTRIBUTING.md export-ignore
+/docs export-ignore
 /phpunit.xml.dist export-ignore
 /pint.json export-ignore
 /slipway.php export-ignore

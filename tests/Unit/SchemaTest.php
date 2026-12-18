@@ -232,4 +232,28 @@ final class SchemaTest extends TestCase
         $this->assertHasError('timeouts.default', Fixture::minimal(['timeouts' => ['default' => 0]]));
         $this->assertHasError('timeouts.default', Fixture::minimal(['timeouts' => ['default' => 9999]]));
     }
+
+    public function test_new_job_settings_are_validated_with_their_path(): void
+    {
+        $this->assertHasError('gate: must be true, false, or the job name', Fixture::minimal(['gate' => ['x']]));
+        $this->assertHasError('stages.test.runner: must be a runner label', Fixture::minimal(['stages' => ['test' => ['runner' => 5, 'steps' => ['pest']]]]));
+        $this->assertHasError('stages.test.shards: must be an integer number of shards from 1 to 256', Fixture::minimal(['stages' => ['test' => ['shards' => 0, 'steps' => ['pest']]]]));
+        $this->assertHasError('stages.test.0: unknown key [service] (did you mean [services]?)', Fixture::minimal(['stages' => ['test' => [['run' => 'x', 'service' => ['mysql']]]]]));
+        $this->assertHasError('cache: unknown key [tool] (did you mean [tools]?)', Fixture::minimal(['cache' => ['tool' => true]]));
+    }
+
+    public function test_inline_steps_accept_services_runner_and_cache(): void
+    {
+        $n = (new Schema())->normalize(Fixture::minimal(['stages' => ['test' => [[
+            'run' => 'php artisan test',
+            'services' => ['mysql' => ['version' => '8.0']],
+            'runner' => ['github' => 'big', 'gitlab' => ['large']],
+            'cache' => ['.phpunit.cache'],
+        ]]]]));
+
+        $step = $n['stages']['test']['steps'][0];
+        $this->assertSame(['mysql' => ['version' => '8.0']], $step['services']);
+        $this->assertSame(['github' => 'big', 'gitlab' => ['large']], $step['runner']);
+        $this->assertSame(['.phpunit.cache'], $step['cache']);
+    }
 }
