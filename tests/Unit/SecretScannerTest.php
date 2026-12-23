@@ -348,6 +348,35 @@ final class SecretScannerTest extends TestCase
         $this->assertSame([], (new SecretScanner())->scanDirectory($this->dir));
     }
 
+    public function test_text_files_that_are_too_large_to_scan_are_listed(): void
+    {
+        file_put_contents($this->dir . '/dump.sql', str_repeat("insert\n", 200_000));
+        file_put_contents($this->dir . '/data.bin', "\0" . str_repeat('x', 1_200_000));
+        file_put_contents($this->dir . '/photo.png', str_repeat('x', 1_200_000));
+        file_put_contents($this->dir . '/small.txt', 'ok');
+
+        $scanner = new SecretScanner();
+        $scanner->scanDirectory($this->dir);
+        $this->assertSame(['dump.sql' => 'larger than 1 MB'], $scanner->unscannedFiles());
+
+        unlink($this->dir . '/dump.sql');
+        $scanner->scanDirectory($this->dir);
+        $this->assertSame([], $scanner->unscannedFiles(), 'every scan starts with an empty list');
+    }
+
+    public function test_a_staged_file_that_is_too_large_to_scan_is_listed(): void
+    {
+        $this->initGitRepository();
+        file_put_contents($this->dir . '/dump.sql', str_repeat("insert\n", 200_000));
+        exec('git -C ' . escapeshellarg($this->dir) . ' add -A 2>&1');
+        file_put_contents($this->dir . '/dump.sql', 'ok');
+
+        $scanner = new SecretScanner();
+        $scanner->scanChanged($this->dir);
+
+        $this->assertSame(['dump.sql (staged)' => 'larger than 1 MB'], $scanner->unscannedFiles());
+    }
+
     public function test_symlinks_are_not_followed(): void
     {
         $outside = Fixture::tempDir();

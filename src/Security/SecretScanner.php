@@ -48,6 +48,9 @@ final class SecretScanner
 
     private int $filesScanned = 0;
 
+    /** @var array<string,string> */
+    private array $unscanned = [];
+
     /** What git printed when the last command failed. */
     private string $gitError = '';
 
@@ -60,6 +63,16 @@ final class SecretScanner
     public function filesScanned(): int
     {
         return $this->filesScanned;
+    }
+
+    /**
+     * Text files the last directory or changed-files scan left out, so a pass never hides them.
+     *
+     * @return array<string,string> Path => why it was not read.
+     */
+    public function unscannedFiles(): array
+    {
+        return $this->unscanned;
     }
 
     /** @return list<Finding> */
@@ -170,6 +183,7 @@ final class SecretScanner
     public function scanDirectory(string $root): array
     {
         $this->filesScanned = 0;
+        $this->unscanned = [];
         $root = rtrim($root, '/\\');
 
         $files = $this->repositoryFiles($root);
@@ -201,6 +215,7 @@ final class SecretScanner
     public function scanChanged(string $root, ?string $base = null): array
     {
         $this->filesScanned = 0;
+        $this->unscanned = [];
         $root = rtrim($root, '/\\');
 
         if ($base !== null && preg_match('/^[A-Za-z0-9_][A-Za-z0-9_.\/@^~{}-]*$/', $base) !== 1) {
@@ -372,21 +387,28 @@ final class SecretScanner
             return [];
         }
 
-        $size = @filesize($full);
-        if ($size === false || $size === 0 || $size > self::MAX_FILE_BYTES) {
+        // One byte over the limit is enough to see that a file is too large.
+        $contents = @file_get_contents($full, length: self::MAX_FILE_BYTES + 1);
+        if ($contents === false) {
+            $this->unscanned[$rel] = 'could not be read';
+
             return [];
         }
 
-        $contents = @file_get_contents($full);
-
-        return $contents === false ? [] : $this->scanContents($contents, $rel);
+        return $this->scanContents($contents, $rel);
     }
 
     /** @return list<Finding> */
     private function scanContents(string $contents, string $location): array
     {
-        if ($contents === '' || strlen($contents) > self::MAX_FILE_BYTES || str_contains(substr($contents, 0, 8000), "\0")) {
-            return []; // empty, too large or binary
+        if ($contents === '' || str_contains(substr($contents, 0, 8000), "\0")) {
+            return []; // empty or binary
+        }
+
+        if (strlen($contents) > self::MAX_FILE_BYTES) {
+            $this->unscanned[$location] = 'larger than 1 MB';
+
+            return [];
         }
 
         $this->filesScanned++;

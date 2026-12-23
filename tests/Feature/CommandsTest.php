@@ -281,6 +281,20 @@ final class CommandsTest extends TestCase
         $this->assertStringContainsString('1 file scanned', $output);
     }
 
+    public function test_scan_names_the_files_it_could_not_read(): void
+    {
+        $dir = Fixture::tempDir();
+        $this->cleanup[] = $dir;
+        file_put_contents($dir . '/dump.sql', str_repeat("insert\n", 200_000));
+
+        $exitCode = Artisan::call('slipway:scan', ['--path' => $dir]);
+        $output = Artisan::output();
+
+        $this->assertSame(0, $exitCode);
+        $this->assertStringContainsString('1 file not scanned', $output);
+        $this->assertStringContainsString('dump.sql (larger than 1 MB)', $output);
+    }
+
     public function test_scan_changed_requires_git_and_base_requires_changed(): void
     {
         $dir = Fixture::tempDir();
