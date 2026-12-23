@@ -123,6 +123,70 @@ final class SecretScannerTest extends TestCase
         $this->assertSame(['Committed credentials file', 'Committed credentials file'], $types);
     }
 
+    public function test_copies_of_env_files_are_flagged_but_templates_and_encrypted_ones_are_not(): void
+    {
+        $flagged = ['.env.backup', '.env.bak', '.env.old', '.env.prod', '.env.live', '.env.production.bak', '.env.local.2026-01-01'];
+        foreach ([...$flagged, '.env.example', '.env.production.example', '.env.testing', '.env.ci', '.env.dusk.local', '.env.production.encrypted', '.envrc'] as $name) {
+            file_put_contents($this->dir . '/' . $name, "APP_NAME=x\n");
+        }
+
+        $locations = array_map(static fn ($f): string => $f->location, (new SecretScanner())->scanDirectory($this->dir));
+        sort($flagged);
+        sort($locations);
+
+        $this->assertSame($flagged, $locations);
+    }
+
+    /** @return array<string,string> */
+    private function assignments(): array
+    {
+        return [
+            'Laravel application key' => 'APP_KEY=' . 'base64:' . str_repeat('aB3dE6', 7) . 'x=',
+            'AWS secret access key' => "'aws_secret_access_key' => '" . str_repeat('aB3/dE6+', 5) . "'",
+            'Password in a connection URL' => 'DATABASE_URL="postgres' . '://app:' . 'k3J9xQ2m' . '@db.acme.io:5432/app"',
+        ];
+    }
+
+    public function test_assignments_in_files_are_detected(): void
+    {
+        foreach ($this->assignments() as $type => $line) {
+            file_put_contents($this->dir . '/notes.txt', "first\n{$line}\n");
+            $findings = (new SecretScanner())->scanDirectory($this->dir);
+
+            $this->assertCount(1, $findings, "{$type} was not detected");
+            $this->assertSame([$type, 'notes.txt:2'], [$findings[0]->type, $findings[0]->location]);
+
+            file_put_contents($this->dir . '/notes.txt', "{$line} # slipway-scan-ignore\n");
+            $this->assertSame([], (new SecretScanner())->scanDirectory($this->dir));
+        }
+    }
+
+    public function test_throwaway_values_in_files_are_not_flagged(): void
+    {
+        $key = $this->assignments()['Laravel application key'];
+        mkdir($this->dir . '/tests');
+        mkdir($this->dir . '/.github');
+        foreach (['.env.testing', '.env.example', '.env.dusk.local', 'tests/bootstrap.php', '.github/ci.yml'] as $file) {
+            file_put_contents($this->dir . '/' . $file, $key . "\n");
+        }
+
+        file_put_contents($this->dir . '/readme.md', implode("\n", [
+            'APP_KEY=',
+            'APP_KEY=base64:',
+            'AWS_SECRET_ACCESS_KEY=' . 'wJalrXUtnFEMI/K7MDENG/' . 'bPxRfiCYEXAMPLEKEY',
+            'AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY}',
+            'mysql://root:password@db.acme.io/app',
+            'mysql://root:k3J9xQ2m@127.0.0.1:3306/app',
+            'mysql://root:k3J9xQ2m@mysql:3306/app',
+            'mysql://user:k3J9xQ2m@db.example.com/app',
+            'mysql://user:${DB_PASSWORD}@db.acme.io/app',
+            'mysql://user:<password>@db.acme.io/app',
+            'mysql://user:your-password@db.acme.io/app',
+        ]));
+
+        $this->assertSame([], array_map(strval(...), (new SecretScanner())->scanDirectory($this->dir)));
+    }
+
     public function test_vendor_node_modules_and_git_are_skipped(): void
     {
         foreach (['vendor/pkg', 'node_modules/pkg', '.git/objects', 'storage/logs'] as $d) {

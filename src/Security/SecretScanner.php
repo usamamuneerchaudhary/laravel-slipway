@@ -33,7 +33,27 @@ final class SecretScanner
 
     private const string SENSITIVE_NAME = '/(?:PASSWORD|PASSWD|SECRET|TOKEN|PRIVATE_KEY|API_KEY|ACCESS_KEY|CREDENTIALS?)$/i';
 
-    private const array COMMITTED_FILES = ['.env', '.env.production', '.env.staging', '.env.local', 'id_rsa', 'id_ed25519', 'id_ecdsa'];
+    /**
+     * Assignments that are only searched for in files. In a pipeline they are ordinary: a workflow may set a
+     * throwaway APP_KEY, or a connection URL for the service container it starts.
+     */
+    private const array FILE_PATTERNS = [
+        'AWS secret access key' => '/\b(?:aws_?)?secret_?access_?key\b["\']?\s*(?:=>|=|:)\s*["\']?(?![A-Za-z0-9\/+]*EXAMPLE)[A-Za-z0-9\/+]{40}(?![A-Za-z0-9\/+=])/i',
+        'Password in a connection URL' => '#\b(?:mysql|mariadb|pgsql|postgres(?:ql)?|mongodb(?:\+srv)?|rediss?|amqps?)://'
+            . '[^\s:/@"\']*:(?![$<{%*\[]|(?:your|my|some)?[_-]?(?:db)?[_-]?(?:pass|password|secret|changeme|example)\b)[^\s:/@"\']{6,}'
+            . '@(?!127\.|0\.0\.0\.0|(?:[\w-]+\.)*example\.|(?:[\w-]+\.)+(?:test|local|localhost|invalid)\b)[\w-]+(?:\.[\w-]+)+#i',
+    ];
+
+    private const string APP_KEY_PATTERN = '/^\s*(?:-\s*|export\s+)?["\']?APP_KEY=["\']?base64:[A-Za-z0-9+\/]{43}=/m';
+
+    /** Where a committed APP_KEY is a throwaway one. */
+    private const string APP_KEY_ALLOWED = '#(?:^|/)(?:tests|\.github)/|(?:^|/)\.env\.(?:testing|ci|dusk[^/]*|[^/]*example)$#';
+
+    /** Env files with real values, copies of them included, and private keys. */
+    private const string COMMITTED_FILE = '/^(?:\.env(?:~|\.(?:backup|bak|old|orig|save|copy|prod|production|staging|stage|live|local)(?:[._-].+)?)?|id_(?:rsa|ed25519|ecdsa))$/';
+
+    /** Templates, and the output of env:encrypt, which is meant to be committed. */
+    private const string NOT_CREDENTIALS = '/\.(?:example|sample|template|dist|encrypted)$/';
 
     private const array SKIP_DIRS = ['.git', 'vendor', 'node_modules', 'storage', 'bootstrap/cache', 'public/build', 'public/hot'];
 
@@ -78,7 +98,16 @@ final class SecretScanner
     /** @return list<Finding> */
     public function scanString(string $text, string $location): array
     {
-        if (! $this->containsAnyPattern($text)) {
+        return $this->search(self::PATTERNS, $text, $location);
+    }
+
+    /**
+     * @param  array<string,string>  $patterns
+     * @return list<Finding>
+     */
+    private function search(array $patterns, string $text, string $location): array
+    {
+        if (! $this->containsAnyPattern($patterns, $text)) {
             return [];
         }
 
@@ -92,7 +121,7 @@ final class SecretScanner
                 continue;
             }
 
-            foreach (self::PATTERNS as $type => $regex) {
+            foreach ($patterns as $type => $regex) {
                 if (preg_match($regex, $line) === 1) {
                     $findings[] = new Finding($type, "{$location}:{$lineNo}");
                 }
@@ -105,10 +134,12 @@ final class SecretScanner
     /**
      * Fast path: nearly every file is clean, so test the whole text once per pattern before paying
      * for a line-by-line pass. No pattern can span a line break, so a miss here is a miss everywhere.
+     *
+     * @param  array<string,string>  $patterns
      */
-    private function containsAnyPattern(string $text): bool
+    private function containsAnyPattern(array $patterns, string $text): bool
     {
-        foreach (self::PATTERNS as $regex) {
+        foreach ($patterns as $regex) {
             if (preg_match($regex, $text) === 1) {
                 return true;
             }
@@ -193,8 +224,8 @@ final class SecretScanner
 
         $findings = [];
 
-        foreach (self::COMMITTED_FILES as $name) {
-            if (is_file($root . '/' . $name) && ! $this->ignored($name)) {
+        foreach (@scandir($root) ?: [] as $name) {
+            if ($this->isCommittedFile($name) && is_file($root . '/' . $name) && ! $this->ignored($name)) {
                 $findings[] = $this->committedFile($name);
             }
         }
@@ -278,17 +309,24 @@ final class SecretScanner
             }
 
             $location = $rel . ' (staged)';
-            if (in_array(basename($rel), self::COMMITTED_FILES, true)) {
+            if ($this->isCommittedFile($rel)) {
                 $findings[] = $this->committedFile($location);
             }
 
             $contents = $this->isBinaryName($rel) ? null : $this->git($root, ['cat-file', 'blob', ':./' . $rel]);
             if ($contents !== null) {
-                array_push($findings, ...$this->scanContents($contents, $location));
+                array_push($findings, ...$this->scanContents($contents, $rel, $location));
             }
         }
 
         return $findings;
+    }
+
+    private function isCommittedFile(string $path): bool
+    {
+        $name = basename($path);
+
+        return preg_match(self::COMMITTED_FILE, $name) === 1 && preg_match(self::NOT_CREDENTIALS, $name) !== 1;
     }
 
     private function committedFile(string $location): Finding
@@ -368,7 +406,7 @@ final class SecretScanner
                 continue;
             }
 
-            if (in_array(basename($rel), self::COMMITTED_FILES, true)) {
+            if ($this->isCommittedFile($rel)) {
                 $findings[] = $this->committedFile($rel);
             }
 
@@ -399,8 +437,10 @@ final class SecretScanner
     }
 
     /** @return list<Finding> */
-    private function scanContents(string $contents, string $location): array
+    private function scanContents(string $contents, string $path, ?string $location = null): array
     {
+        $location ??= $path;
+
         if ($contents === '' || str_contains(substr($contents, 0, 8000), "\0")) {
             return []; // empty or binary
         }
@@ -413,7 +453,12 @@ final class SecretScanner
 
         $this->filesScanned++;
 
-        return $this->scanString($contents, $location);
+        $patterns = self::PATTERNS + self::FILE_PATTERNS;
+        if (preg_match(self::APP_KEY_ALLOWED, $path) !== 1) {
+            $patterns['Laravel application key'] = self::APP_KEY_PATTERN;
+        }
+
+        return $this->search($patterns, $contents, $location);
     }
 
     private function isBinaryName(string $rel): bool
