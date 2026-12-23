@@ -390,8 +390,13 @@ final class SecretScannerTest extends TestCase
         $this->initGitRepository();
         file_put_contents($this->dir . '/leak.txt', $this->samples()['GitHub token']);
 
-        // What git does in a container whose user does not own the checkout ("dubious ownership").
-        putenv('GIT_TEST_ASSUME_DIFFERENT_OWNER=1');
+        // What git does in a container whose user does not own the checkout ("dubious ownership"). The git
+        // config of the machine is left out, because "safe.directory = *" in it turns the check off.
+        $environment = ['GIT_TEST_ASSUME_DIFFERENT_OWNER' => '1', 'GIT_CONFIG_GLOBAL' => '/dev/null', 'GIT_CONFIG_NOSYSTEM' => '1'];
+        $previous = array_map(getenv(...), array_combine(array_keys($environment), array_keys($environment)));
+        foreach ($environment as $name => $value) {
+            putenv("{$name}={$value}");
+        }
 
         try {
             (new SecretScanner())->scanChanged($this->dir);
@@ -400,7 +405,9 @@ final class SecretScannerTest extends TestCase
             $this->assertStringContainsString('git could not read this repository', $exception->getMessage());
             $this->assertStringContainsString('dubious ownership', $exception->getMessage());
         } finally {
-            putenv('GIT_TEST_ASSUME_DIFFERENT_OWNER');
+            foreach ($previous as $name => $value) {
+                putenv($value === false ? $name : "{$name}={$value}");
+            }
         }
     }
 
