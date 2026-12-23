@@ -225,6 +225,9 @@ final class DeployersTest extends TestCase
         $this->assertInvalid('[commands]', $d, $this->env('command', ['commands' => 'echo hi']));
         $this->assertInvalid('secrets.0', $d, $this->env('command', ['commands' => ['x'], 'secrets' => ['lower']]));
         $this->assertInvalid('tools.0', $d, $this->env('command', ['commands' => ['x'], 'tools' => ['wget']]));
+        $this->assertInvalid('option [secrets] must be a list', $d, $this->env('command', ['commands' => ['x'], 'secrets' => 'TOKEN']));
+        $this->assertInvalid('option [tools] must be a list', $d, $this->env('command', ['commands' => ['x'], 'tools' => 'curl']));
+        $this->assertInvalid('option [tools] must be a list', $d, $this->env('command', ['commands' => ['x'], 'tools' => ['curl' => true]]));
         $this->assertInvalid('[php]', $d, $this->env('command', ['commands' => ['x'], 'php' => 'yes']));
         $this->assertSame([], $d->validate($this->env('command', ['commands' => ['echo hi'], 'tools' => ['curl'], 'secrets' => ['TOKEN']])));
     }
