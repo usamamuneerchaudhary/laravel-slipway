@@ -16,7 +16,8 @@ use Usamamuneerchaudhary\Slipway\Model\Environment;
  *   <path>/current                 symlink to the live release, switched atomically
  *
  * Host keys are verified (StrictHostKeyChecking=yes) against the SSH_KNOWN_HOSTS secret,
- * so a man-in-the-middle cannot impersonate your server.
+ * so a man-in-the-middle cannot impersonate your server. The key and the host keys are kept in a
+ * temporary directory for the length of the job; ~/.ssh on the runner is never touched.
  *
  * Options:
  *   host, user, path     required
@@ -127,11 +128,12 @@ final class SshDeployer extends AbstractDeployer
 
         $template = <<<'SH'
 umask 077
-mkdir -p "$HOME/.ssh"
-trap 'rm -f "$HOME/.ssh/slipway_deploy_key"' EXIT
-printf '%s\n' "$__KEY__" > "$HOME/.ssh/slipway_deploy_key"
-printf '%s\n' "$__KNOWN__" > "$HOME/.ssh/known_hosts"
-SSH_OPTS="-i $HOME/.ssh/slipway_deploy_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=30 -o ServerAliveCountMax=4 -p __PORT__"
+SSH_DIR=$(mktemp -d)
+trap 'rm -rf "$SSH_DIR"' EXIT
+trap 'exit 1' HUP INT TERM
+printf '%s\n' "$__KEY__" > "$SSH_DIR/key"
+printf '%s\n' "$__KNOWN__" > "$SSH_DIR/known_hosts"
+SSH_OPTS="-i $SSH_DIR/key -o UserKnownHostsFile=$SSH_DIR/known_hosts -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=30 -o ServerAliveCountMax=4 -p __PORT__"
 TARGET=__USER__@__HOST__
 BASE=__PATH__
 RELEASE=$(date -u +%Y%m%d%H%M%S)
