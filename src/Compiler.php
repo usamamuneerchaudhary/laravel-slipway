@@ -13,9 +13,11 @@ use Usamamuneerchaudhary\Slipway\Contracts\Driver;
 use Usamamuneerchaudhary\Slipway\Contracts\ReportsDiagnostics;
 use Usamamuneerchaudhary\Slipway\Drivers\GitHubDriver;
 use Usamamuneerchaudhary\Slipway\Drivers\RenderException;
+use Usamamuneerchaudhary\Slipway\Model\Job;
 use Usamamuneerchaudhary\Slipway\Model\Pipeline;
 use Usamamuneerchaudhary\Slipway\Model\Support;
 use Usamamuneerchaudhary\Slipway\Policies\PolicyEngine;
+use Usamamuneerchaudhary\Slipway\Policies\RawOverrides;
 use Usamamuneerchaudhary\Slipway\Security\SecretScanner;
 use Usamamuneerchaudhary\Slipway\Support\ActionPins;
 use Usamamuneerchaudhary\Slipway\Support\RequiredChecks;
@@ -90,6 +92,12 @@ final class Compiler
             $warnings = array_merge($warnings, $capWarnings);
             $errors = array_merge($errors, $capErrors);
             $left !== [] && $omitted[$driver->label()] = $left;
+
+            if ($normalized['policies'] !== []) {
+                $unseen = RawOverrides::unseen((string) $name, $driverConfig['raw'], array_map(static fn (Job $job): string => $job->id, $pipeline->jobs));
+                $unseen !== [] && $warnings[] = "drivers.{$name}.raw changes " . implode(', ', $unseen)
+                    . '. Policies check the generated pipeline before raw is merged, so they do not see this.';
+            }
 
             try {
                 $yaml = $driver->render($pipeline, $driverConfig);
