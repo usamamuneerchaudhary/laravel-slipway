@@ -13,6 +13,7 @@ use Usamamuneerchaudhary\Slipway\Model\Service;
 use Usamamuneerchaudhary\Slipway\Model\Step;
 use Usamamuneerchaudhary\Slipway\Model\StepType;
 use Usamamuneerchaudhary\Slipway\Model\Support;
+use Usamamuneerchaudhary\Slipway\Support\Shell;
 use Usamamuneerchaudhary\Slipway\Support\Yaml;
 
 /**
@@ -513,6 +514,11 @@ SH,
             ];
         }
 
+        $refCheck = $this->refCheck($job);
+        if ($refCheck !== null) {
+            $steps[] = ['name' => 'Check the exact branch or tag', 'run' => $refCheck];
+        }
+
         if ($needsCheckout) {
             $with = ['persist-credentials' => false];
             // Diff-only steps compare against the pull request's target branch, which a shallow clone lacks.
@@ -767,6 +773,36 @@ SH,
         }
 
         return implode(' || ', $parts);
+    }
+
+    /**
+     * Expressions compare strings without looking at case, so the `if` of a deploy to "main" also passes
+     * on a branch named "Main". The shell compares exactly, before the job reads any secret.
+     */
+    private function refCheck(Job $job): ?string
+    {
+        if ($job->environment === null || ($job->branches === null && $job->tags === null)) {
+            return null;
+        }
+
+        $patterns = [];
+        foreach (['push' => ['refs/heads/', $job->branches], 'tag' => ['refs/tags/', $job->tags]] as $event => [$prefix, $names]) {
+            if (! in_array($event, $job->events, true)) {
+                continue;
+            }
+            foreach ($names ?? ['*'] as $name) {
+                $literal = rtrim($name, '*');
+                $patterns[] = Shell::quote($prefix . $literal) . ($literal === $name ? '' : '*');
+            }
+        }
+
+        return 'case "$GITHUB_REF" in' . "\n"
+            . '  ' . implode('|', $patterns) . ") ;;\n"
+            . "  *)\n"
+            . '    echo "$GITHUB_REF is not a branch or tag that deploys to ' . $job->environment . '. Names are case-sensitive." >&2' . "\n"
+            . "    exit 1\n"
+            . "    ;;\n"
+            . "esac\n";
     }
 
     /** @param list<string>|null $branches */
