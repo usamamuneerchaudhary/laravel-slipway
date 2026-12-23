@@ -30,19 +30,7 @@ abstract class AbstractPolicy implements Policy
      */
     protected function ancestors(Pipeline $pipeline, Job $job): array
     {
-        $seen = [];
-        $queue = $job->needs;
-
-        while ($queue !== []) {
-            $id = array_shift($queue);
-            if (isset($seen[$id])) {
-                continue;
-            }
-            $seen[$id] = $pipeline->job($id);
-            array_push($queue, ...$seen[$id]->needs);
-        }
-
-        return array_values($seen);
+        return $pipeline->ancestors($job);
     }
 
     /**

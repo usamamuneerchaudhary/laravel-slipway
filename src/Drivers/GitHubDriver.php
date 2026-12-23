@@ -369,6 +369,10 @@ final class GitHubDriver extends AbstractDriver
         }
 
         $condition = $this->condition($job, $pipeline);
+        if (! $job->gate) {
+            $condition = $this->withSkippableNeeds($condition, $job, $pipeline);
+        }
+
         if ($job->gate) {
             // always(): the gate must report a failure when a job it needs failed or was cancelled.
             // A skipped required check counts as passing, so the gate must never be skipped.
@@ -414,6 +418,32 @@ final class GitHubDriver extends AbstractDriver
         $out['steps'] = $this->steps($job);
 
         return $out;
+    }
+
+    /**
+     * GitHub skips a job when anything in its chain of needs was skipped, which includes a stage that
+     * "on" keeps out of this run. Such a job checks its needs itself: each must have succeeded, or been
+     * skipped in a run it does not take part in. Without a limited stage the default check is enough.
+     */
+    private function withSkippableNeeds(?string $condition, Job $job, Pipeline $pipeline): ?string
+    {
+        $limited = array_filter($pipeline->ancestors($job), static fn (Job $earlier): bool => ! $earlier->runsWhenever($job));
+        if ($limited === []) {
+            return $condition;
+        }
+
+        $parts = ['!cancelled()'];
+        $condition !== null && $parts[] = "({$condition})";
+
+        foreach ($job->needs as $id) {
+            $earlier = $pipeline->job($id);
+            $succeeded = "needs.{$id}.result == 'success'";
+            $parts[] = $earlier->runsWhenever($job)
+                ? $succeeded
+                : "({$succeeded} || (needs.{$id}.result == 'skipped' && !(" . $this->condition($earlier, $pipeline) . ')))';
+        }
+
+        return implode(' && ', $parts);
     }
 
     private function jobName(Job $job): string

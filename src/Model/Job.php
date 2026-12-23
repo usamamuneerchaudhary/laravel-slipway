@@ -84,6 +84,81 @@ final class Job
     }
 
     /**
+     * The separate kinds of run this job takes part in: one per event, and one per branch or tag
+     * filter where it has them.
+     *
+     * @return list<array{event:string,filter:?string}> A null filter means every configured branch or tag.
+     */
+    public function runs(): array
+    {
+        $runs = [];
+        foreach ($this->events as $event) {
+            foreach ($this->filtersFor($event) ?? [null] as $filter) {
+                $runs[] = ['event' => $event, 'filter' => $filter];
+            }
+        }
+
+        return $runs;
+    }
+
+    /**
+     * Whether this job always runs in the given kind of run.
+     *
+     * @param array{event:string,filter:?string} $run
+     */
+    public function takesPartIn(array $run): bool
+    {
+        if (! in_array($run['event'], $this->events, true)) {
+            return false;
+        }
+
+        $filters = $this->filtersFor($run['event']);
+
+        return $filters === null || ($run['filter'] !== null && Pipeline::matchesAny($run['filter'], $filters));
+    }
+
+    /** Whether this job runs every time $other does. */
+    public function runsWhenever(self $other): bool
+    {
+        foreach ($other->runs() as $run) {
+            if (! $this->takesPartIn($run)) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /** Whether one pipeline run can contain both jobs. */
+    public function canRunWith(self $other): bool
+    {
+        foreach ($other->runs() as $theirs) {
+            foreach ($this->runs() as $ours) {
+                if ($ours['event'] === $theirs['event'] && (
+                    $ours['filter'] === null
+                    || $theirs['filter'] === null
+                    || Pipeline::matchesAny($ours['filter'], [$theirs['filter']])
+                    || Pipeline::matchesAny($theirs['filter'], [$ours['filter']])
+                )) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /** @return list<string>|null */
+    private function filtersFor(string $event): ?array
+    {
+        return match ($event) {
+            'push' => $this->branches,
+            'tag' => $this->tags,
+            default => null,
+        };
+    }
+
+    /**
      * Copy of this job with some constructor properties replaced.
      *
      * @param array<string,mixed> $changes property name => new value

@@ -52,6 +52,28 @@ final class Pipeline
     }
 
     /**
+     * Every job that must finish before $job can start (transitive `needs`).
+     *
+     * @return list<Job>
+     */
+    public function ancestors(Job $job): array
+    {
+        $seen = [];
+        $queue = $job->needs;
+
+        while ($queue !== []) {
+            $id = array_shift($queue);
+            if (isset($seen[$id])) {
+                continue;
+            }
+            $seen[$id] = $this->job($id);
+            array_push($queue, ...$seen[$id]->needs);
+        }
+
+        return array_values($seen);
+    }
+
+    /**
      * Jobs that run for a given trigger. For `push`, pass the branch name.
      *
      * @return list<Job>
