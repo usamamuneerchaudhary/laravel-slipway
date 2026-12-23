@@ -4,9 +4,12 @@ declare(strict_types=1);
 
 namespace Usamamuneerchaudhary\Slipway\Tests\Unit;
 
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
+use Symfony\Component\Yaml\Yaml;
 use Usamamuneerchaudhary\Slipway\Config\ConfigException;
 use Usamamuneerchaudhary\Slipway\Tests\Support\Fixture;
+use Usamamuneerchaudhary\Slipway\Tests\Support\ShellHarness;
 
 /** `${{ }}` inside an inline command, on GitHub Actions. */
 final class ExpressionsTest extends TestCase
@@ -72,5 +75,45 @@ final class ExpressionsTest extends TestCase
         ]));
 
         $this->assertNotEmpty(array_filter($result->warnings, static fn (string $w): bool => str_contains($w, 'which only GitHub Actions evaluates. gitlab pass it')));
+    }
+
+    /** @return iterable<string,array{0:string,1:string}> */
+    public static function quotedCommands(): iterable
+    {
+        yield 'unquoted' => ['echo ${{ github.sha }}', "abc123\n"];
+        yield 'double quotes' => ['echo "it\'s ${{ github.sha }}"', "it's abc123\n"];
+        yield 'single quotes' => ["echo 'a \${{ github.sha }} b'", "a abc123 b\n"];
+        yield 'twice in single quotes' => ["echo '\${{ github.sha }}-\${{ github.sha }}'", "abc123-abc123\n"];
+        yield 'after closed single quotes' => ["echo 'a' \${{ github.sha }}", "a abc123\n"];
+        yield 'an escaped quote' => ['echo \\\' ${{ github.sha }}', "' abc123\n"];
+        yield 'a quote in a comment' => ["# don't\necho \${{ github.sha }}", "abc123\n"];
+        yield 'a nested shell' => ["sh -c 'echo \"\${{ github.sha }}\"'", "abc123\n"];
+        yield 'quotes in a command substitution' => ["echo \"\$(printf %s '\${{ github.sha }}')\"", "abc123\n"];
+        yield 'after a command substitution' => ["echo \"\$(printf %s 'a') \${{ github.sha }}\"", "a abc123\n"];
+        yield 'a plain heredoc with a quote in it' => ["cat <<EOF\nit's \${{ github.sha }}\nEOF", "it's abc123\n"];
+        yield 'after a quoted heredoc' => ["cat <<'EOF'\nit's\nEOF\necho \${{ github.sha }}", "it's\nabc123\n"];
+    }
+
+    #[DataProvider('quotedCommands')]
+    public function test_a_moved_value_reaches_the_command_however_it_is_quoted(string $command, string $output): void
+    {
+        $steps = Yaml::parse($this->yaml($command))['jobs']['test']['steps'];
+        $run = array_column($steps, 'run', 'name')['Run'];
+        $shell = new ShellHarness();
+
+        try {
+            $result = $shell->run($run, ['SLIPWAY_GITHUB_SHA' => 'abc123']);
+        } finally {
+            $shell->cleanup();
+        }
+
+        $this->assertSame($output, $result['out'], $run);
+    }
+
+    public function test_an_expression_in_a_quoted_heredoc_is_rejected(): void
+    {
+        foreach (["cat <<'EOF'\nsha \${{ github.sha }}\nEOF", "cat <<-\"END\" > x\n\tsha \${{ github.sha }}\n\tEND"] as $command) {
+            $this->assertStringContainsString('in a heredoc with a quoted delimiter', $this->error($command));
+        }
     }
 }

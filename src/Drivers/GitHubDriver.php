@@ -14,6 +14,7 @@ use Usamamuneerchaudhary\Slipway\Model\Step;
 use Usamamuneerchaudhary\Slipway\Model\StepType;
 use Usamamuneerchaudhary\Slipway\Model\Support;
 use Usamamuneerchaudhary\Slipway\Support\Shell;
+use Usamamuneerchaudhary\Slipway\Support\ShellQuoting;
 use Usamamuneerchaudhary\Slipway\Support\Yaml;
 
 /**
@@ -661,7 +662,9 @@ SH,
 
         $env = [];
         $errors = [];
-        $run = (string) preg_replace_callback('/\$\{\{\s*(.*?)\s*\}\}/s', function (array $m) use ($step, &$env, &$errors): string {
+        $script = $run;
+        $run = (string) preg_replace_callback('/\$\{\{\s*(.*?)\s*\}\}/s', function (array $match) use ($script, $step, &$env, &$errors): string {
+            $m = array_column($match, 0);
             $expression = $m[1];
 
             if (preg_match('/^secrets\.([A-Za-z_][A-Za-z0-9_]*)$/D', $expression, $secret) === 1) {
@@ -684,7 +687,20 @@ SH,
                     $name = 'SLIPWAY_' . strtoupper(trim((string) preg_replace('/[^A-Za-z0-9]+/', '_', $expression), '_'));
                     $env[$name] = '${{ ' . $expression . ' }}';
 
-                    return '${' . $name . '}';
+                    // A variable does not expand in single quotes, so close them around it.
+                    switch (ShellQuoting::at($script, $match[0][1])) {
+                        case ShellQuoting::SINGLE_QUOTED:
+                            return "'\"\${{$name}}\"'";
+                        case ShellQuoting::ANSI_QUOTED:
+                            return "'\"\${{$name}}\"$'";
+                        case ShellQuoting::QUOTED_HEREDOC:
+                            $errors[] = "Step [{$step->name}] uses the expression \"\${{ {$expression} }}\" in a heredoc with a quoted delimiter, where the shell expands nothing. "
+                                . "Remove the quotes around the delimiter, or read the value outside the heredoc.";
+
+                            return $m[0];
+                        default:
+                            return '${' . $name . '}';
+                    }
                 }
             }
 
@@ -692,7 +708,7 @@ SH,
                 . "(e.g. 'env' => ['VALUE' => '\${{ {$expression} }}']) and read \$VALUE instead. Only matrix.*, strategy.*, vars.* and fixed github.* values such as github.sha and github.run_id are moved there automatically.";
 
             return $m[0];
-        }, $run);
+        }, $run, flags: PREG_OFFSET_CAPTURE);
 
         if ($errors !== []) {
             throw new RenderException($errors);
