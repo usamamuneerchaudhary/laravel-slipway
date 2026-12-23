@@ -181,11 +181,7 @@ final class SecretScanner
 
         foreach (self::COMMITTED_FILES as $name) {
             if (is_file($root . '/' . $name) && ! $this->ignored($name)) {
-                $findings[] = new Finding(
-                    'Committed credentials file',
-                    $name,
-                    'Remove it from the repository, add it to .gitignore, and rotate anything it contained.'
-                );
+                $findings[] = $this->committedFile($name);
             }
         }
 
@@ -195,7 +191,7 @@ final class SecretScanner
     }
 
     /**
-     * Scan only the files that changed: modified, staged and untracked (not gitignored) files, or,
+     * Scan only the files that changed: modified, staged (as staged) and untracked (not gitignored) files, or,
      * with $base, everything that differs from that ref. Deleted files are ignored. Meant for
      * pre-commit hooks and pull request checks, where a full scan of a large repository is wasteful.
      *
@@ -231,7 +227,7 @@ final class SecretScanner
                 throw new RuntimeException('git could not read this repository, so nothing was scanned.' . ($this->gitError !== '' ? ' ' . $this->gitError : ''));
             }
 
-            return $this->scanFiles($root, $files);
+            return [...$this->scanFiles($root, $files), ...$this->scanStaged($root)];
         }
 
         $untracked = $this->git($root, ['ls-files', '-z', '--others', '--exclude-standard']);
@@ -240,7 +236,53 @@ final class SecretScanner
             throw new RuntimeException('Could not list untracked files. Is git available?');
         }
 
-        return $this->scanFiles($root, array_values(array_unique([...$this->splitPaths($tracked), ...$this->splitPaths($untracked)])));
+        $files = array_values(array_unique([...$this->splitPaths($tracked), ...$this->splitPaths($untracked)]));
+
+        return [...$this->scanFiles($root, $files), ...$this->scanStaged($root)];
+    }
+
+    /**
+     * Staged content that differs from the file on disk. The next commit contains what is staged, so a
+     * credential that was staged and then edited out of the working copy would still be committed.
+     *
+     * @return list<Finding>
+     */
+    private function scanStaged(string $root): array
+    {
+        $staged = $this->git($root, ['diff', '--cached', '--name-only', '--relative', '--diff-filter=ACMR', '-z', '--']);
+        $edited = $this->git($root, ['diff', '--name-only', '--relative', '-z', '--']);
+
+        if ($staged === null || $edited === null) {
+            throw new RuntimeException('git could not list the staged files.' . ($this->gitError !== '' ? ' ' . $this->gitError : ''));
+        }
+
+        $findings = [];
+        foreach (array_intersect($this->splitPaths($staged), $this->splitPaths($edited)) as $rel) {
+            if ($this->skippedDir($root, $rel) || $this->ignored($rel)) {
+                continue;
+            }
+
+            $location = $rel . ' (staged)';
+            if (in_array(basename($rel), self::COMMITTED_FILES, true)) {
+                $findings[] = $this->committedFile($location);
+            }
+
+            $contents = $this->isBinaryName($rel) ? null : $this->git($root, ['cat-file', 'blob', ':./' . $rel]);
+            if ($contents !== null) {
+                array_push($findings, ...$this->scanContents($contents, $location));
+            }
+        }
+
+        return $findings;
+    }
+
+    private function committedFile(string $location): Finding
+    {
+        return new Finding(
+            'Committed credentials file',
+            $location,
+            'Remove it from the repository, add it to .gitignore, and rotate anything it contained.'
+        );
     }
 
     /**
@@ -312,11 +354,7 @@ final class SecretScanner
             }
 
             if (in_array(basename($rel), self::COMMITTED_FILES, true)) {
-                $findings[] = new Finding(
-                    'Committed credentials file',
-                    $rel,
-                    'Remove it from the repository, add it to .gitignore, and rotate anything it contained.'
-                );
+                $findings[] = $this->committedFile($rel);
             }
 
             foreach ($this->scanFile($full, $rel) as $finding) {
@@ -330,7 +368,7 @@ final class SecretScanner
     /** @return list<Finding> */
     private function scanFile(string $full, string $rel): array
     {
-        if (in_array(strtolower(pathinfo($rel, PATHINFO_EXTENSION)), self::BINARY_EXTENSIONS, true)) {
+        if ($this->isBinaryName($rel)) {
             return [];
         }
 
@@ -340,13 +378,25 @@ final class SecretScanner
         }
 
         $contents = @file_get_contents($full);
-        if ($contents === false || str_contains(substr($contents, 0, 8000), "\0")) {
-            return []; // unreadable or binary
+
+        return $contents === false ? [] : $this->scanContents($contents, $rel);
+    }
+
+    /** @return list<Finding> */
+    private function scanContents(string $contents, string $location): array
+    {
+        if ($contents === '' || strlen($contents) > self::MAX_FILE_BYTES || str_contains(substr($contents, 0, 8000), "\0")) {
+            return []; // empty, too large or binary
         }
 
         $this->filesScanned++;
 
-        return $this->scanString($contents, $rel);
+        return $this->scanString($contents, $location);
+    }
+
+    private function isBinaryName(string $rel): bool
+    {
+        return in_array(strtolower(pathinfo($rel, PATHINFO_EXTENSION)), self::BINARY_EXTENSIONS, true);
     }
 
     /** @param list<Finding> $findings */

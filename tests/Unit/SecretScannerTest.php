@@ -279,6 +279,48 @@ final class SecretScannerTest extends TestCase
         }
     }
 
+    public function test_changed_scan_reads_what_is_staged_even_when_the_file_was_edited_or_removed_since(): void
+    {
+        $this->initGitRepository();
+        file_put_contents($this->dir . '/a.txt', "clean\n");
+        file_put_contents($this->dir . '/b.txt', "clean\n");
+        $this->commitEverything();
+
+        $git = 'git -C ' . escapeshellarg($this->dir);
+        foreach (['a.txt', 'b.txt', '.env'] as $file) {
+            file_put_contents($this->dir . '/' . $file, "x\nkey=" . $this->samples()['GitHub token'] . "\n");
+        }
+        exec("{$git} add -A 2>&1");
+        file_put_contents($this->dir . '/a.txt', "clean again\n");
+        unlink($this->dir . '/b.txt');
+        unlink($this->dir . '/.env');
+
+        $locations = array_map(static fn ($f): string => $f->location, (new SecretScanner())->scanChanged($this->dir));
+        sort($locations);
+
+        $this->assertSame(['.env (staged)', '.env (staged):2', 'a.txt (staged):2', 'b.txt (staged):2'], $locations);
+    }
+
+    public function test_a_staged_file_that_is_unchanged_on_disk_is_reported_once(): void
+    {
+        $this->initGitRepository();
+        file_put_contents($this->dir . '/a.txt', $this->samples()['GitHub token']);
+        exec('git -C ' . escapeshellarg($this->dir) . ' add -A 2>&1');
+
+        $this->assertCount(1, (new SecretScanner())->scanChanged($this->dir));
+    }
+
+    public function test_staged_content_respects_ignored_paths(): void
+    {
+        $this->initGitRepository();
+        mkdir($this->dir . '/fixtures');
+        file_put_contents($this->dir . '/fixtures/a.txt', $this->samples()['GitHub token']);
+        exec('git -C ' . escapeshellarg($this->dir) . ' add -A 2>&1');
+        unlink($this->dir . '/fixtures/a.txt');
+
+        $this->assertSame([], (new SecretScanner(['fixtures']))->scanChanged($this->dir));
+    }
+
     public function test_changed_scan_fails_when_git_cannot_read_the_repository(): void
     {
         $this->initGitRepository();
