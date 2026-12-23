@@ -24,7 +24,8 @@ abstract class AbstractPolicy implements Policy
     }
 
     /**
-     * Every job that must finish before $job can start (transitive `needs`).
+     * Every job that must finish before $job can start (transitive `needs`). A job limited with "on"
+     * can be in this list and still be missing from some of $job's runs: use gap() to require a check.
      *
      * @return list<Job>
      */
@@ -47,6 +48,42 @@ abstract class AbstractPolicy implements Policy
         }
 
         return false;
+    }
+
+    /**
+     * Whether $job can start in a run where no earlier job runs a command matching $regex. A stage
+     * limited to pull requests or a schedule does not protect a deploy that starts on a push.
+     *
+     * @return string|null Null when every run is covered, else a hint about why it is not ("" when
+     *                     no stage runs the command at all).
+     */
+    protected function gap(Pipeline $pipeline, Job $job, string $regex): ?string
+    {
+        $checks = array_filter($this->ancestors($pipeline, $job), fn (Job $earlier): bool => $this->anyStepMatches([$earlier], $regex));
+
+        $uncovered = [];
+        foreach ($job->runs() as $run) {
+            foreach ($checks as $check) {
+                if ($check->takesPartIn($run)) {
+                    continue 2;
+                }
+            }
+            $uncovered[] = $run['event'];
+        }
+
+        if ($uncovered === []) {
+            return null;
+        }
+
+        $hints = [];
+        foreach ($pipeline->jobs as $other) {
+            if ($other->environment === null && $this->anyStepMatches([$other], $regex)) {
+                $hints[] = "stage [{$other->stage}] runs on " . implode(', ', $other->events);
+            }
+        }
+
+        return $hints === [] ? '' : ' ' . ucfirst(implode(' and ', array_unique($hints)))
+            . ", but [{$job->environment}] deploys on " . implode(', ', array_unique($uncovered)) . '.';
     }
 
     /** @return list<Job> Deploy jobs for the targeted environments. */
