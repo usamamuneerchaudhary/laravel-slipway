@@ -33,7 +33,27 @@ final class SecretScanner
 
     private const string SENSITIVE_NAME = '/(?:PASSWORD|PASSWD|SECRET|TOKEN|PRIVATE_KEY|API_KEY|ACCESS_KEY|CREDENTIALS?)$/i';
 
-    private const array COMMITTED_FILES = ['.env', '.env.production', '.env.staging', '.env.local', 'id_rsa', 'id_ed25519', 'id_ecdsa'];
+    /**
+     * Assignments that are only searched for in files. In a pipeline they are ordinary: a workflow may set a
+     * throwaway APP_KEY, or a connection URL for the service container it starts.
+     */
+    private const array FILE_PATTERNS = [
+        'AWS secret access key' => '/\b(?:aws_?)?secret_?access_?key\b["\']?\s*(?:=>|=|:)\s*["\']?(?![A-Za-z0-9\/+]*EXAMPLE)[A-Za-z0-9\/+]{40}(?![A-Za-z0-9\/+=])/i',
+        'Password in a connection URL' => '#\b(?:mysql|mariadb|pgsql|postgres(?:ql)?|mongodb(?:\+srv)?|rediss?|amqps?)://'
+            . '[^\s:/@"\']*:(?![$<{%*\[]|(?:your|my|some)?[_-]?(?:db)?[_-]?(?:pass|password|secret|changeme|example)\b)[^\s:/@"\']{6,}'
+            . '@(?!127\.|0\.0\.0\.0|(?:[\w-]+\.)*example\.|(?:[\w-]+\.)+(?:test|local|localhost|invalid)\b)[\w-]+(?:\.[\w-]+)+#i',
+    ];
+
+    private const string APP_KEY_PATTERN = '/^\s*(?:-\s*|export\s+)?["\']?APP_KEY=["\']?base64:[A-Za-z0-9+\/]{43}=/m';
+
+    /** Where a committed APP_KEY is a throwaway one. */
+    private const string APP_KEY_ALLOWED = '#(?:^|/)(?:tests|\.github)/|(?:^|/)\.env\.(?:testing|ci|dusk[^/]*|[^/]*example)$#';
+
+    /** Env files with real values, copies of them included, and private keys. */
+    private const string COMMITTED_FILE = '/^(?:\.env(?:~|\.(?:backup|bak|old|orig|save|copy|prod|production|staging|stage|live|local)(?:[._-].+)?)?|id_(?:rsa|ed25519|ecdsa))$/';
+
+    /** Templates, and the output of env:encrypt, which is meant to be committed. */
+    private const string NOT_CREDENTIALS = '/\.(?:example|sample|template|dist|encrypted)$/';
 
     private const array SKIP_DIRS = ['.git', 'vendor', 'node_modules', 'storage', 'bootstrap/cache', 'public/build', 'public/hot'];
 
@@ -48,6 +68,12 @@ final class SecretScanner
 
     private int $filesScanned = 0;
 
+    /** @var array<string,string> */
+    private array $unscanned = [];
+
+    /** What git printed when the last command failed. */
+    private string $gitError = '';
+
     /** @param list<string> $ignorePrefixes Relative path prefixes excluded from file scans. */
     public function __construct(private readonly array $ignorePrefixes = [])
     {
@@ -59,10 +85,29 @@ final class SecretScanner
         return $this->filesScanned;
     }
 
+    /**
+     * Text files the last directory or changed-files scan left out, so a pass never hides them.
+     *
+     * @return array<string,string> Path => why it was not read.
+     */
+    public function unscannedFiles(): array
+    {
+        return $this->unscanned;
+    }
+
     /** @return list<Finding> */
     public function scanString(string $text, string $location): array
     {
-        if (! $this->containsAnyPattern($text)) {
+        return $this->search(self::PATTERNS, $text, $location);
+    }
+
+    /**
+     * @param  array<string,string>  $patterns
+     * @return list<Finding>
+     */
+    private function search(array $patterns, string $text, string $location): array
+    {
+        if (! $this->containsAnyPattern($patterns, $text)) {
             return [];
         }
 
@@ -76,7 +121,7 @@ final class SecretScanner
                 continue;
             }
 
-            foreach (self::PATTERNS as $type => $regex) {
+            foreach ($patterns as $type => $regex) {
                 if (preg_match($regex, $line) === 1) {
                     $findings[] = new Finding($type, "{$location}:{$lineNo}");
                 }
@@ -89,10 +134,12 @@ final class SecretScanner
     /**
      * Fast path: nearly every file is clean, so test the whole text once per pattern before paying
      * for a line-by-line pass. No pattern can span a line break, so a miss here is a miss everywhere.
+     *
+     * @param  array<string,string>  $patterns
      */
-    private function containsAnyPattern(string $text): bool
+    private function containsAnyPattern(array $patterns, string $text): bool
     {
-        foreach (self::PATTERNS as $regex) {
+        foreach ($patterns as $regex) {
             if (preg_match($regex, $text) === 1) {
                 return true;
             }
@@ -167,6 +214,7 @@ final class SecretScanner
     public function scanDirectory(string $root): array
     {
         $this->filesScanned = 0;
+        $this->unscanned = [];
         $root = rtrim($root, '/\\');
 
         $files = $this->repositoryFiles($root);
@@ -176,13 +224,9 @@ final class SecretScanner
 
         $findings = [];
 
-        foreach (self::COMMITTED_FILES as $name) {
-            if (is_file($root . '/' . $name) && ! $this->ignored($name)) {
-                $findings[] = new Finding(
-                    'Committed credentials file',
-                    $name,
-                    'Remove it from the repository, add it to .gitignore, and rotate anything it contained.'
-                );
+        foreach (@scandir($root) ?: [] as $name) {
+            if ($this->isCommittedFile($name) && is_file($root . '/' . $name) && ! $this->ignored($name)) {
+                $findings[] = $this->committedFile($name);
             }
         }
 
@@ -192,16 +236,17 @@ final class SecretScanner
     }
 
     /**
-     * Scan only the files that changed: modified, staged and untracked (not gitignored) files, or,
+     * Scan only the files that changed: modified, staged (as staged) and untracked (not gitignored) files, or,
      * with $base, everything that differs from that ref. Deleted files are ignored. Meant for
      * pre-commit hooks and pull request checks, where a full scan of a large repository is wasteful.
      *
      * @return list<Finding>
-     * @throws RuntimeException When $root is not a git work tree, git is unavailable, or $base is not a valid ref.
+     * @throws RuntimeException When $root is not a git work tree, git is unavailable or cannot read it, or $base is not a valid ref.
      */
     public function scanChanged(string $root, ?string $base = null): array
     {
         $this->filesScanned = 0;
+        $this->unscanned = [];
         $root = rtrim($root, '/\\');
 
         if ($base !== null && preg_match('/^[A-Za-z0-9_][A-Za-z0-9_.\/@^~{}-]*$/', $base) !== 1) {
@@ -220,8 +265,15 @@ final class SecretScanner
         }
 
         if ($tracked === null) {
-            // No commits yet: every non-ignored file is "new".
-            return $this->scanFiles($root, $this->repositoryFiles($root) ?? []);
+            // Either there are no commits yet, and every non-ignored file is "new", or git cannot read
+            // the repository at all. The second must not look like a clean scan.
+            $files = $this->repositoryFiles($root);
+
+            if ($files === null) {
+                throw new RuntimeException('git could not read this repository, so nothing was scanned.' . ($this->gitError !== '' ? ' ' . $this->gitError : ''));
+            }
+
+            return [...$this->scanFiles($root, $files), ...$this->scanStaged($root)];
         }
 
         $untracked = $this->git($root, ['ls-files', '-z', '--others', '--exclude-standard']);
@@ -230,7 +282,60 @@ final class SecretScanner
             throw new RuntimeException('Could not list untracked files. Is git available?');
         }
 
-        return $this->scanFiles($root, array_values(array_unique([...$this->splitPaths($tracked), ...$this->splitPaths($untracked)])));
+        $files = array_values(array_unique([...$this->splitPaths($tracked), ...$this->splitPaths($untracked)]));
+
+        return [...$this->scanFiles($root, $files), ...$this->scanStaged($root)];
+    }
+
+    /**
+     * Staged content that differs from the file on disk. The next commit contains what is staged, so a
+     * credential that was staged and then edited out of the working copy would still be committed.
+     *
+     * @return list<Finding>
+     */
+    private function scanStaged(string $root): array
+    {
+        $staged = $this->git($root, ['diff', '--cached', '--name-only', '--relative', '--diff-filter=ACMR', '-z', '--']);
+        $edited = $this->git($root, ['diff', '--name-only', '--relative', '-z', '--']);
+
+        if ($staged === null || $edited === null) {
+            throw new RuntimeException('git could not list the staged files.' . ($this->gitError !== '' ? ' ' . $this->gitError : ''));
+        }
+
+        $findings = [];
+        foreach (array_intersect($this->splitPaths($staged), $this->splitPaths($edited)) as $rel) {
+            if ($this->skippedDir($root, $rel) || $this->ignored($rel)) {
+                continue;
+            }
+
+            $location = $rel . ' (staged)';
+            if ($this->isCommittedFile($rel)) {
+                $findings[] = $this->committedFile($location);
+            }
+
+            $contents = $this->isBinaryName($rel) ? null : $this->git($root, ['cat-file', 'blob', ':./' . $rel]);
+            if ($contents !== null) {
+                array_push($findings, ...$this->scanContents($contents, $rel, $location));
+            }
+        }
+
+        return $findings;
+    }
+
+    private function isCommittedFile(string $path): bool
+    {
+        $name = basename($path);
+
+        return preg_match(self::COMMITTED_FILE, $name) === 1 && preg_match(self::NOT_CREDENTIALS, $name) !== 1;
+    }
+
+    private function committedFile(string $location): Finding
+    {
+        return new Finding(
+            'Committed credentials file',
+            $location,
+            'Remove it from the repository, add it to .gitignore, and rotate anything it contained.'
+        );
     }
 
     /**
@@ -267,11 +372,17 @@ final class SecretScanner
         }
 
         $output = (string) stream_get_contents($pipes[1]);
-        stream_get_contents($pipes[2]);
+        $error = (string) stream_get_contents($pipes[2]);
         fclose($pipes[1]);
         fclose($pipes[2]);
 
-        return proc_close($process) === 0 ? $output : null;
+        if (proc_close($process) !== 0) {
+            $this->gitError = trim(strtok($error, "\n") ?: '');
+
+            return null;
+        }
+
+        return $output;
     }
 
     /** @return list<string> */
@@ -295,12 +406,8 @@ final class SecretScanner
                 continue;
             }
 
-            if (in_array(basename($rel), self::COMMITTED_FILES, true)) {
-                $findings[] = new Finding(
-                    'Committed credentials file',
-                    $rel,
-                    'Remove it from the repository, add it to .gitignore, and rotate anything it contained.'
-                );
+            if ($this->isCommittedFile($rel)) {
+                $findings[] = $this->committedFile($rel);
             }
 
             foreach ($this->scanFile($full, $rel) as $finding) {
@@ -314,23 +421,49 @@ final class SecretScanner
     /** @return list<Finding> */
     private function scanFile(string $full, string $rel): array
     {
-        if (in_array(strtolower(pathinfo($rel, PATHINFO_EXTENSION)), self::BINARY_EXTENSIONS, true)) {
+        if ($this->isBinaryName($rel)) {
             return [];
         }
 
-        $size = @filesize($full);
-        if ($size === false || $size === 0 || $size > self::MAX_FILE_BYTES) {
+        // One byte over the limit is enough to see that a file is too large.
+        $contents = @file_get_contents($full, length: self::MAX_FILE_BYTES + 1);
+        if ($contents === false) {
+            $this->unscanned[$rel] = 'could not be read';
+
             return [];
         }
 
-        $contents = @file_get_contents($full);
-        if ($contents === false || str_contains(substr($contents, 0, 8000), "\0")) {
-            return []; // unreadable or binary
+        return $this->scanContents($contents, $rel);
+    }
+
+    /** @return list<Finding> */
+    private function scanContents(string $contents, string $path, ?string $location = null): array
+    {
+        $location ??= $path;
+
+        if ($contents === '' || str_contains(substr($contents, 0, 8000), "\0")) {
+            return []; // empty or binary
+        }
+
+        if (strlen($contents) > self::MAX_FILE_BYTES) {
+            $this->unscanned[$location] = 'larger than 1 MB';
+
+            return [];
         }
 
         $this->filesScanned++;
 
-        return $this->scanString($contents, $rel);
+        $patterns = self::PATTERNS + self::FILE_PATTERNS;
+        if (preg_match(self::APP_KEY_ALLOWED, $path) !== 1) {
+            $patterns['Laravel application key'] = self::APP_KEY_PATTERN;
+        }
+
+        return $this->search($patterns, $contents, $location);
+    }
+
+    private function isBinaryName(string $rel): bool
+    {
+        return in_array(strtolower(pathinfo($rel, PATHINFO_EXTENSION)), self::BINARY_EXTENSIONS, true);
     }
 
     /** @param list<Finding> $findings */

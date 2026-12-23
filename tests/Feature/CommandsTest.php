@@ -11,6 +11,7 @@ use Usamamuneerchaudhary\Slipway\Local\DockerDetector;
 use Usamamuneerchaudhary\Slipway\SlipwayServiceProvider;
 use Usamamuneerchaudhary\Slipway\Support\Actionlint;
 use Usamamuneerchaudhary\Slipway\Support\ActionPins;
+use Usamamuneerchaudhary\Slipway\Support\GitHubDoctor;
 use Usamamuneerchaudhary\Slipway\Tests\Support\Fixture;
 
 /**
@@ -70,12 +71,68 @@ final class CommandsTest extends TestCase
     {
         $registered = array_keys(Artisan::all());
 
-        foreach (['init', 'compile', 'check', 'validate', 'explain', 'drivers', 'scan', 'verify', 'pin', 'test-pipeline', 'tia'] as $name) {
+        foreach (['init', 'compile', 'check', 'validate', 'explain', 'drivers', 'scan', 'verify', 'pin', 'test-pipeline', 'tia', 'run', 'checks', 'doctor'] as $name) {
             $this->assertContains("slipway:{$name}", $registered);
         }
 
         $this->assertInstanceOf(DriverManager::class, $this->app->make(DriverManager::class));
         $this->assertSame($this->app->make('slipway.steps'), $this->app->make('slipway.steps'), 'registries are shared singletons');
+    }
+
+    public function test_every_command_class_is_registered(): void
+    {
+        $registered = array_map(static fn (object $command): string => $command::class, Artisan::all());
+
+        foreach (glob(dirname(__DIR__, 2) . '/src/Console/*Command.php') ?: [] as $file) {
+            $class = 'Usamamuneerchaudhary\\Slipway\\Console\\' . basename($file, '.php');
+            if (! (new \ReflectionClass($class))->isAbstract()) {
+                $this->assertContains($class, $registered);
+            }
+        }
+    }
+
+    public function test_run_executes_a_stage_and_stops_at_the_first_failing_line(): void
+    {
+        $out = $this->app->basePath('slipway-run.txt');
+        $this->cleanup[] = $out;
+        config()->set('slipway', Fixture::minimal([
+            'env' => ['GREETING' => 'hello'],
+            'stages' => ['quality' => ['php' => false, 'steps' => [['run' => "printf %s \"\$GREETING\" > slipway-run.txt\nfalse\nprintf no > slipway-run.txt"]]]],
+        ]));
+
+        $this->artisan('slipway:run')->assertExitCode(1);
+        $this->assertSame('hello', file_get_contents($out));
+    }
+
+    public function test_run_rejects_an_unknown_stage(): void
+    {
+        config()->set('slipway', Fixture::minimal());
+
+        $this->artisan('slipway:run', ['stage' => 'nope'])->expectsOutputToContain('Unknown stage [nope]')->assertExitCode(1);
+    }
+
+    public function test_checks_prints_the_required_status_checks(): void
+    {
+        config()->set('slipway', Fixture::minimal(['gate' => 'CI passed']));
+
+        $this->artisan('slipway:checks')->expectsOutputToContain('CI passed')->assertExitCode(0);
+    }
+
+    public function test_doctor_reports_missing_names(): void
+    {
+        config()->set('slipway', Fixture::minimal([
+            'environments' => ['production' => ['branch' => 'main', 'via' => 'forge']],
+            'secrets' => ['FORGE_DEPLOY_URL'],
+        ]));
+        $this->app->instance(GitHubDoctor::class, new GitHubDoctor(static fn (array $args): array => [
+            'exit' => 0,
+            'stdout' => $args[0] === 'repo' ? 'acme/app' : ($args[0] === 'api' ? 'production' : ''),
+            'stderr' => '',
+        ]));
+
+        $this->artisan('slipway:doctor')
+            ->expectsOutputToContain('Secret [FORGE_DEPLOY_URL] is missing')
+            ->assertExitCode(1);
     }
 
     public function test_init_writes_the_config_and_refuses_to_overwrite_it(): void
@@ -222,6 +279,20 @@ final class CommandsTest extends TestCase
         $this->assertStringContainsString('PASS', $output);
         $this->assertStringContainsString('No credentials found', $output);
         $this->assertStringContainsString('1 file scanned', $output);
+    }
+
+    public function test_scan_names_the_files_it_could_not_read(): void
+    {
+        $dir = Fixture::tempDir();
+        $this->cleanup[] = $dir;
+        file_put_contents($dir . '/dump.sql', str_repeat("insert\n", 200_000));
+
+        $exitCode = Artisan::call('slipway:scan', ['--path' => $dir]);
+        $output = Artisan::output();
+
+        $this->assertSame(0, $exitCode);
+        $this->assertStringContainsString('1 file not scanned', $output);
+        $this->assertStringContainsString('dump.sql (larger than 1 MB)', $output);
     }
 
     public function test_scan_changed_requires_git_and_base_requires_changed(): void

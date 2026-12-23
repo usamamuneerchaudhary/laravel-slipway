@@ -23,6 +23,7 @@ use Usamamuneerchaudhary\Slipway\Model\Triggers;
 use Usamamuneerchaudhary\Slipway\Steps\BuildArtifact;
 use Usamamuneerchaudhary\Slipway\Support\NotificationScript;
 use Usamamuneerchaudhary\Slipway\Support\Registry;
+use Usamamuneerchaudhary\Slipway\Support\SecretReferences;
 use Usamamuneerchaudhary\Slipway\Support\ServiceCatalog;
 
 /**
@@ -78,11 +79,11 @@ final class PipelineBuilder
         }
 
         $jobs = [];
-        $previous = [];
+        $ciStages = [];
 
         $firstStage = true;
         foreach ($config['stages'] as $stageName => $stage) {
-            $stageJobs = $this->buildStage((string) $stageName, $stage, $config, $enabled, $previous);
+            $stageJobs = $this->buildStage((string) $stageName, $stage, $config, $enabled);
 
             if ($firstStage && $config['guard']) {
                 // The drift guard runs alongside the first stage so it never adds wall-clock time.
@@ -90,10 +91,9 @@ final class PipelineBuilder
             }
             $firstStage = false;
 
-            foreach ($stageJobs as $job) {
-                $jobs[] = $job;
-            }
-            $previous = array_map(static fn (Job $j): string => $j->id, $stageJobs);
+            $stageJobs = array_map(fn (Job $j): Job => $j->with(['needs' => $this->needsOf($j, $ciStages)]), $stageJobs);
+            array_push($jobs, ...$stageJobs);
+            $ciStages[] = $stageJobs;
         }
 
         if (isset($config['gate']) && $jobs !== []) {
@@ -119,7 +119,7 @@ final class PipelineBuilder
             );
             $environments[$environment->name] = $environment;
 
-            $job = $this->buildDeployJob($environment, $config, $previous, $deployJobs, $jobs);
+            $job = $this->buildDeployJob($environment, $config, $ciStages, $deployJobs, $jobs);
             if ($job !== null) {
                 $deployJobs[$environment->name] = $job;
                 $jobs[] = $job;
@@ -142,6 +142,7 @@ final class PipelineBuilder
             cancelSuperseded: $config['concurrency']['cancel_superseded'],
             notifications: $config['notifications'],
             tia: $tia,
+            rawSecrets: $this->rawSecrets($config['drivers']),
         );
     }
 
@@ -150,13 +151,47 @@ final class PipelineBuilder
     // ---------------------------------------------------------------------
 
     /**
+     * The earlier jobs a job waits for: those of the stage before it that can run together with it.
+     * When a stage is limited with "on", it is not there in every run, so the job also waits for the
+     * stage before that one, until each of its own runs has a job to follow.
+     *
+     * @param list<list<Job>> $stages The stages before this job, in order.
+     * @return list<string>
+     */
+    private function needsOf(Job $job, array $stages): array
+    {
+        $needs = [];
+        $open = $job->runs();
+
+        foreach (array_reverse($stages) as $stage) {
+            $together = array_values(array_filter($stage, static fn (Job $earlier): bool => $earlier->canRunWith($job)));
+            $needs = [...array_map(static fn (Job $j): string => $j->id, $together), ...$needs];
+
+            $open = array_filter($open, static function (array $run) use ($together): bool {
+                foreach ($together as $earlier) {
+                    if ($earlier->takesPartIn($run)) {
+                        return false;
+                    }
+                }
+
+                return true;
+            });
+
+            if ($open === []) {
+                break;
+            }
+        }
+
+        return $needs;
+    }
+
+    /**
      * @param array<string,mixed> $stage
      * @param array<string,mixed> $config
      * @param list<string>        $enabled
-     * @param list<string>        $previous Job ids of the preceding stage.
      * @return list<Job>
      */
-    private function buildStage(string $name, array $stage, array $config, array $enabled, array $previous): array
+    private function buildStage(string $name, array $stage, array $config, array $enabled): array
     {
         $units = [];
         foreach ($stage['steps'] as $entry) {
@@ -209,7 +244,6 @@ final class PipelineBuilder
                 $stage['options'],
                 $config,
                 $enabled,
-                $previous,
                 $runner,
                 $cachePaths,
             );
@@ -338,7 +372,6 @@ final class PipelineBuilder
      * @param array<string,mixed> $options
      * @param array<string,mixed> $config
      * @param list<string>        $enabled
-     * @param list<string>        $previous
      * @param array<string,string|list<string>> $runner
      * @param list<string>        $cachePaths Extra cached paths set on the steps of this job.
      */
@@ -350,7 +383,6 @@ final class PipelineBuilder
         array $options,
         array $config,
         array $enabled,
-        array $previous,
         array $runner = [],
         array $cachePaths = [],
     ): Job {
@@ -491,7 +523,6 @@ final class PipelineBuilder
             id: $id,
             name: $label === null ? $title : "{$title}: {$label}",
             stage: $stage,
-            needs: $previous,
             phpVersions: $phpVersions,
             extensions: $options['extensions'] ?? $config['extensions'],
             coverage: $coverage,
@@ -522,11 +553,11 @@ final class PipelineBuilder
 
     /**
      * @param array<string,mixed>  $config
-     * @param list<string>         $previous     Last CI stage's job ids.
+     * @param list<list<Job>>      $ciStages     The CI stages, in order.
      * @param array<string,Job>    $deployJobs   Deploy jobs built so far, by environment name.
      * @param list<Job>            $jobs         All jobs so far (to check an artifact is published).
      */
-    private function buildDeployJob(Environment $environment, array $config, array $previous, array $deployJobs, array $jobs): ?Job
+    private function buildDeployJob(Environment $environment, array $config, array $ciStages, array $deployJobs, array $jobs): ?Job
     {
         $path = "environments.{$environment->name}";
 
@@ -593,8 +624,6 @@ final class PipelineBuilder
             }
         }
 
-        $needs = $parent !== null ? [$parent->id] : $previous;
-
         $tools = $deployer->tools($environment);
         if ($environment->verify !== null) {
             $tools[] = 'curl';
@@ -625,11 +654,10 @@ final class PipelineBuilder
         $verifyMinutes = $environment->verify === null ? 0 : (int) ceil($environment->verify['retries'] * ($environment->verify['delay'] + 15) / 60);
         $timeout = min(360, max($config['timeouts']['default'], $verifyMinutes + 15));
 
-        return new Job(
+        $job = new Job(
             id: 'deploy-' . $environment->name,
             name: 'Deploy: ' . $environment->name,
             stage: 'deploy-' . $environment->name,
-            needs: $needs,
             phpVersions: $needsPhp ? [end($config['php'])] : [],
             extensions: $config['extensions'],
             tools: $tools,
@@ -644,6 +672,21 @@ final class PipelineBuilder
             consumesArtifact: $usesArtifact,
             env: $config['env'],
         );
+
+        if ($parent !== null && $parent->runsWhenever($job)) {
+            return $job->with(['needs' => [$parent->id]]);
+        }
+
+        // With its own branch or tag, this environment also deploys in runs the one before it is not
+        // part of. It follows CI itself then, or a failed test run would not stop it.
+        $needs = $this->needsOf($job, $ciStages);
+        if ($parent !== null) {
+            $this->warn("{$path}.after: [{$environment->after}] does not deploy on every run of [{$environment->name}], which has its own branch or tag. "
+                . "[{$environment->name}] only waits for it in runs that contain both. Remove \"branch\" and \"tag\" to always deploy after it.");
+            $parent->canRunWith($job) && $needs[] = $parent->id;
+        }
+
+        return $job->with(['needs' => $needs]);
     }
 
     // ---------------------------------------------------------------------
@@ -765,6 +808,27 @@ final class PipelineBuilder
                 }
             }
         }
+    }
+
+    /**
+     * @param  array<string,array<string,mixed>>  $drivers
+     * @return list<string>
+     */
+    private function rawSecrets(array $drivers): array
+    {
+        $names = [];
+        foreach ($drivers as $driver => $driverConfig) {
+            if (! $driverConfig['enabled']) {
+                continue;
+            }
+
+            array_push($names, ...SecretReferences::names($driverConfig['raw']));
+            foreach (SecretReferences::unnamed($driverConfig['raw']) as $expression) {
+                $this->warn("drivers.{$driver}.raw: \"\${{ {$expression} }}\" reads secrets without naming them, so Slipway cannot check them against the \"secrets\" list.");
+            }
+        }
+
+        return array_values(array_unique($names));
     }
 
     /** @param array<string,mixed> $config */

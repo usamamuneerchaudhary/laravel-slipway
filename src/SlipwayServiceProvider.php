@@ -7,11 +7,14 @@ namespace Usamamuneerchaudhary\Slipway;
 use Illuminate\Contracts\Foundation\Application;
 use Illuminate\Support\ServiceProvider;
 use Usamamuneerchaudhary\Slipway\Console\CheckCommand;
+use Usamamuneerchaudhary\Slipway\Console\ChecksCommand;
 use Usamamuneerchaudhary\Slipway\Console\CompileCommand;
+use Usamamuneerchaudhary\Slipway\Console\DoctorCommand;
 use Usamamuneerchaudhary\Slipway\Console\DriversCommand;
 use Usamamuneerchaudhary\Slipway\Console\ExplainCommand;
 use Usamamuneerchaudhary\Slipway\Console\InitCommand;
 use Usamamuneerchaudhary\Slipway\Console\PinCommand;
+use Usamamuneerchaudhary\Slipway\Console\RunCommand;
 use Usamamuneerchaudhary\Slipway\Console\ScanCommand;
 use Usamamuneerchaudhary\Slipway\Console\TestPipelineCommand;
 use Usamamuneerchaudhary\Slipway\Console\TiaCommand;
@@ -73,6 +76,9 @@ final class SlipwayServiceProvider extends ServiceProvider
             PinCommand::class,
             TestPipelineCommand::class,
             TiaCommand::class,
+            RunCommand::class,
+            ChecksCommand::class,
+            DoctorCommand::class,
         ]);
     }
 }

@@ -29,6 +29,7 @@ final class SshDeployScriptTest extends TestCase
         $this->h = new ShellHarness();
         $this->base = $this->h->root . '/srv/app';
         mkdir($this->base . '/shared', 0775, true);
+        mkdir($this->h->root . '/tmp');
 
         $env = new Environment(
             name: 'staging',
@@ -59,6 +60,7 @@ final class SshDeployScriptTest extends TestCase
             'SSH_PRIVATE_KEY' => 'fake-key',
             'SSH_KNOWN_HOSTS' => 'fake-hosts',
             'STAGING_URL' => 'https://staging.example.test',
+            'TMPDIR' => $this->h->root . '/tmp',
         ]);
         sleep(1); // releases are named by UTC second; keep them distinct
 
@@ -201,11 +203,11 @@ final class SshDeployScriptTest extends TestCase
 
         $healthy = $this->deploy();
         $this->assertSame(0, $healthy['code'], $healthy['out']);
-        $this->assertFileDoesNotExist($this->h->home . '/.ssh/slipway_deploy_key');
+        $this->assertSame([], glob($this->h->root . '/tmp/*'));
 
         $failed = $this->deploy(500);
         $this->assertSame(1, $failed['code']);
-        $this->assertFileDoesNotExist($this->h->home . '/.ssh/slipway_deploy_key');
+        $this->assertSame([], glob($this->h->root . '/tmp/*'));
     }
 
     public function test_a_failure_while_pruning_old_releases_does_not_fail_a_live_deploy(): void
@@ -222,5 +224,43 @@ final class SshDeployScriptTest extends TestCase
         $this->assertStringContainsString('Warning: could not remove old release', $result['out']);
         $this->assertStringContainsString('Verified:', $result['out']);
         $this->assertNotNull($this->current());
+    }
+
+    public function test_it_leaves_the_ssh_directory_of_the_runner_alone(): void
+    {
+        touch($this->base . '/shared/.env');
+        mkdir($this->h->home . '/.ssh');
+        file_put_contents($this->h->home . '/.ssh/known_hosts', 'personal');
+
+        $this->assertSame(0, $this->deploy()['code']);
+
+        $this->assertSame(['known_hosts'], array_values(array_diff(scandir($this->h->home . '/.ssh') ?: [], ['.', '..'])));
+        $this->assertSame('personal', file_get_contents($this->h->home . '/.ssh/known_hosts'));
+    }
+
+    public function test_every_connection_uses_the_given_key_and_known_hosts_which_are_gone_afterwards(): void
+    {
+        touch($this->base . '/shared/.env');
+        $ssh = (string) file_get_contents($this->h->bin . '/ssh');
+        $this->h->tool('ssh', str_replace("#!/bin/sh\n", <<<'SH'
+#!/bin/sh
+key=''; hosts=''; previous=''
+for argument; do
+  [ "$previous" = '-i' ] && key="$argument"
+  case "$argument" in UserKnownHostsFile=*) hosts="${argument#*=}" ;; esac
+  previous="$argument"
+done
+echo "ssh key=$(cat "$key") hosts=$(cat "$hosts") mode=$(ls -l "$key" | cut -c1-10) dir=$(dirname "$key")" >> "$MOCK_LOG"
+
+SH, $ssh));
+
+        $this->assertSame(0, $this->deploy()['code']);
+
+        $calls = preg_grep('/^ssh /', explode("\n", $this->h->calls())) ?: [];
+        $this->assertGreaterThanOrEqual(3, count($calls));
+        foreach ($calls as $call) {
+            $this->assertStringStartsWith('ssh key=fake-key hosts=fake-hosts mode=-rw------- dir=', $call);
+            $this->assertDirectoryDoesNotExist(substr($call, strpos($call, 'dir=') + 4));
+        }
     }
 }

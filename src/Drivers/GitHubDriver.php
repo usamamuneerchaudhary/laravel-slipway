@@ -13,6 +13,8 @@ use Usamamuneerchaudhary\Slipway\Model\Service;
 use Usamamuneerchaudhary\Slipway\Model\Step;
 use Usamamuneerchaudhary\Slipway\Model\StepType;
 use Usamamuneerchaudhary\Slipway\Model\Support;
+use Usamamuneerchaudhary\Slipway\Support\Shell;
+use Usamamuneerchaudhary\Slipway\Support\ShellQuoting;
 use Usamamuneerchaudhary\Slipway\Support\Yaml;
 
 /**
@@ -369,6 +371,10 @@ final class GitHubDriver extends AbstractDriver
         }
 
         $condition = $this->condition($job, $pipeline);
+        if (! $job->gate) {
+            $condition = $this->withSkippableNeeds($condition, $job, $pipeline);
+        }
+
         if ($job->gate) {
             // always(): the gate must report a failure when a job it needs failed or was cancelled.
             // A skipped required check counts as passing, so the gate must never be skipped.
@@ -414,6 +420,32 @@ final class GitHubDriver extends AbstractDriver
         $out['steps'] = $this->steps($job);
 
         return $out;
+    }
+
+    /**
+     * GitHub skips a job when anything in its chain of needs was skipped, which includes a stage that
+     * "on" keeps out of this run. Such a job checks its needs itself: each must have succeeded, or been
+     * skipped in a run it does not take part in. Without a limited stage the default check is enough.
+     */
+    private function withSkippableNeeds(?string $condition, Job $job, Pipeline $pipeline): ?string
+    {
+        $limited = array_filter($pipeline->ancestors($job), static fn (Job $earlier): bool => ! $earlier->runsWhenever($job));
+        if ($limited === []) {
+            return $condition;
+        }
+
+        $parts = ['!cancelled()'];
+        $condition !== null && $parts[] = "({$condition})";
+
+        foreach ($job->needs as $id) {
+            $earlier = $pipeline->job($id);
+            $succeeded = "needs.{$id}.result == 'success'";
+            $parts[] = $earlier->runsWhenever($job)
+                ? $succeeded
+                : "({$succeeded} || (needs.{$id}.result == 'skipped' && !(" . $this->condition($earlier, $pipeline) . ')))';
+        }
+
+        return implode(' && ', $parts);
     }
 
     private function jobName(Job $job): string
@@ -481,6 +513,11 @@ done
 
 SH,
             ];
+        }
+
+        $refCheck = $this->refCheck($job);
+        if ($refCheck !== null) {
+            $steps[] = ['name' => 'Check the exact branch or tag', 'run' => $refCheck];
         }
 
         if ($needsCheckout) {
@@ -625,7 +662,9 @@ SH,
 
         $env = [];
         $errors = [];
-        $run = (string) preg_replace_callback('/\$\{\{\s*(.*?)\s*\}\}/s', function (array $m) use ($step, &$env, &$errors): string {
+        $script = $run;
+        $run = (string) preg_replace_callback('/\$\{\{\s*(.*?)\s*\}\}/s', function (array $match) use ($script, $step, &$env, &$errors): string {
+            $m = array_column($match, 0);
             $expression = $m[1];
 
             if (preg_match('/^secrets\.([A-Za-z_][A-Za-z0-9_]*)$/D', $expression, $secret) === 1) {
@@ -648,7 +687,20 @@ SH,
                     $name = 'SLIPWAY_' . strtoupper(trim((string) preg_replace('/[^A-Za-z0-9]+/', '_', $expression), '_'));
                     $env[$name] = '${{ ' . $expression . ' }}';
 
-                    return '${' . $name . '}';
+                    // A variable does not expand in single quotes, so close them around it.
+                    switch (ShellQuoting::at($script, $match[0][1])) {
+                        case ShellQuoting::SINGLE_QUOTED:
+                            return "'\"\${{$name}}\"'";
+                        case ShellQuoting::ANSI_QUOTED:
+                            return "'\"\${{$name}}\"$'";
+                        case ShellQuoting::QUOTED_HEREDOC:
+                            $errors[] = "Step [{$step->name}] uses the expression \"\${{ {$expression} }}\" in a heredoc with a quoted delimiter, where the shell expands nothing. "
+                                . "Remove the quotes around the delimiter, or read the value outside the heredoc.";
+
+                            return $m[0];
+                        default:
+                            return '${' . $name . '}';
+                    }
                 }
             }
 
@@ -656,7 +708,7 @@ SH,
                 . "(e.g. 'env' => ['VALUE' => '\${{ {$expression} }}']) and read \$VALUE instead. Only matrix.*, strategy.*, vars.* and fixed github.* values such as github.sha and github.run_id are moved there automatically.";
 
             return $m[0];
-        }, $run);
+        }, $run, flags: PREG_OFFSET_CAPTURE);
 
         if ($errors !== []) {
             throw new RenderException($errors);
@@ -737,6 +789,36 @@ SH,
         }
 
         return implode(' || ', $parts);
+    }
+
+    /**
+     * Expressions compare strings without looking at case, so the `if` of a deploy to "main" also passes
+     * on a branch named "Main". The shell compares exactly, before the job reads any secret.
+     */
+    private function refCheck(Job $job): ?string
+    {
+        if ($job->environment === null || ($job->branches === null && $job->tags === null)) {
+            return null;
+        }
+
+        $patterns = [];
+        foreach (['push' => ['refs/heads/', $job->branches], 'tag' => ['refs/tags/', $job->tags]] as $event => [$prefix, $names]) {
+            if (! in_array($event, $job->events, true)) {
+                continue;
+            }
+            foreach ($names ?? ['*'] as $name) {
+                $literal = rtrim($name, '*');
+                $patterns[] = Shell::quote($prefix . $literal) . ($literal === $name ? '' : '*');
+            }
+        }
+
+        return 'case "$GITHUB_REF" in' . "\n"
+            . '  ' . implode('|', $patterns) . ") ;;\n"
+            . "  *)\n"
+            . '    echo "$GITHUB_REF is not a branch or tag that deploys to ' . $job->environment . '. Names are case-sensitive." >&2' . "\n"
+            . "    exit 1\n"
+            . "    ;;\n"
+            . "esac\n";
     }
 
     /** @param list<string>|null $branches */

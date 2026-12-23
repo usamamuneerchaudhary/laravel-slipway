@@ -48,18 +48,33 @@ final class GitHubDoctor
             ];
         }
 
+        $unread = [];
+        $names = function (array $args, string $what) use (&$unread): array {
+            $result = ($this->run)($args);
+            if ($result['exit'] !== 0) {
+                $unread[] = "gh could not list {$what}. Your login may lack access to them.";
+            }
+
+            return $this->nameLines($result);
+        };
+
         $present = [];
-        foreach ($this->nameLines(($this->run)(['secret', 'list', '--json', 'name', '--jq', '.[].name'])) as $name) {
+        foreach ($names(['secret', 'list', '--json', 'name', '--jq', '.[].name'], 'the repository secrets') as $name) {
             $present[$name] = true;
         }
 
         $remoteEnvironments = [];
-        foreach ($this->nameLines(($this->run)(['api', 'repos/' . $repo . '/environments', '--jq', '.environments[].name'])) as $name) {
+        foreach ($names(['api', 'repos/' . $repo . '/environments', '--jq', '.environments[].name'], 'the environments') as $name) {
             $remoteEnvironments[$name] = true;
         }
 
         $lines = ['Repository: ' . $repo];
         $ok = true;
+
+        // A list that could not be read says nothing about which names exist.
+        if ($unread !== []) {
+            return ['ok' => false, 'lines' => [...$lines, ...$unread]];
+        }
 
         foreach (array_keys($pipeline->environments) as $environment) {
             if (! isset($remoteEnvironments[$environment])) {
@@ -70,7 +85,7 @@ final class GitHubDoctor
             }
 
             $lines[] = "Environment [{$environment}] exists.";
-            foreach ($this->nameLines(($this->run)(['secret', 'list', '--env', $environment, '--json', 'name', '--jq', '.[].name'])) as $name) {
+            foreach ($names(['secret', 'list', '--env', $environment, '--json', 'name', '--jq', '.[].name'], "the secrets of environment [{$environment}]") as $name) {
                 $present[$name] = true;
             }
         }
@@ -79,6 +94,10 @@ final class GitHubDoctor
             $lines[] = 'No secrets or environments declared.';
 
             return ['ok' => true, 'lines' => $lines];
+        }
+
+        if ($unread !== []) {
+            return ['ok' => false, 'lines' => [...$lines, ...$unread]];
         }
 
         foreach ($pipeline->declaredSecrets as $secret) {
@@ -129,12 +148,17 @@ final class GitHubDoctor
             [1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
             $pipes,
             null,
-            [
-                'PATH' => (string) getenv('PATH'),
-                'HOME' => (string) getenv('HOME'),
+            array_filter([
+                'PATH' => getenv('PATH'),
+                'HOME' => getenv('HOME'),
+                'XDG_CONFIG_HOME' => getenv('XDG_CONFIG_HOME'),
+                'GH_CONFIG_DIR' => getenv('GH_CONFIG_DIR'),
+                'GH_HOST' => getenv('GH_HOST'),
+                'GH_TOKEN' => getenv('GH_TOKEN'),
+                'GITHUB_TOKEN' => getenv('GITHUB_TOKEN'),
                 'GH_PROMPT_DISABLED' => '1',
                 'GH_NO_UPDATE_NOTIFIER' => '1',
-            ],
+            ], is_string(...)),
         );
 
         if (! is_resource($process)) {

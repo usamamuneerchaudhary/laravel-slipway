@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Usamamuneerchaudhary\Slipway\Config;
 
 use InvalidArgumentException;
+use Usamamuneerchaudhary\Slipway\Support\SecretReferences;
 use Usamamuneerchaudhary\Slipway\Support\ServiceCatalog;
 
 /**
@@ -1007,6 +1008,10 @@ final class Schema
             if (! is_scalar($v)) {
                 $this->errors[] = "{$path}.{$name}: must be a string, number or boolean.";
                 continue;
+            }
+
+            foreach (SecretReferences::unnamed($v) as $expression) {
+                $this->errors[] = "{$path}.{$name}: \"\${{ {$expression} }}\" reads secrets without naming them. Read each one by name, e.g. \${{ secrets.API_TOKEN }}, and list it under \"secrets\".";
             }
 
             $out[$name] = (string) $v;

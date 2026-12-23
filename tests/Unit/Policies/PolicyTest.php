@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Usamamuneerchaudhary\Slipway\Tests\Unit\Policies;
 
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Usamamuneerchaudhary\Slipway\Config\ConfigException;
 use Usamamuneerchaudhary\Slipway\Contracts\Policy;
@@ -75,6 +76,56 @@ final class PolicyTest extends TestCase
         $errors = $this->errors($config);
         $this->assertStringContainsString('Environment [staging] can be deployed without running tests', $errors);
         $this->assertStringContainsString('Environment [production] can be deployed without running tests', $errors);
+    }
+
+    /** @return array<string,array{string,string,string,string}> */
+    public static function checksThatRunInOtherRuns(): array
+    {
+        return [
+            'tests only on pull requests' => ['tests-before-deploy', 'test', 'pull_request', 'pest'],
+            'audit only on a schedule' => ['audit-before-production', 'quality', 'schedule', 'composer-audit'],
+        ];
+    }
+
+    #[DataProvider('checksThatRunInOtherRuns')]
+    public function test_a_check_that_does_not_run_with_the_deploy_does_not_count(string $policy, string $stage, string $event, string $step): void
+    {
+        $errors = $this->errors($this->config([$policy], static function (array $c) use ($stage, $event, $step): array {
+            $c['stages'][$stage] = ['on' => [$event], 'steps' => [$step]];
+
+            return $c;
+        }));
+
+        $this->assertStringContainsString("Environment [production] can be deployed without", $errors);
+        $this->assertStringContainsString("Stage [{$stage}] runs on {$event}, but [production] deploys on push", $errors);
+    }
+
+    public function test_a_check_must_cover_every_trigger_of_the_environment(): void
+    {
+        $config = fn (array $on): array => Fixture::minimal([
+            'triggers' => ['push' => ['main'], 'tags' => ['v*'], 'pull_request' => true],
+            'stages' => ['quality' => ['pint'], 'test' => ['on' => $on, 'steps' => ['pest']]],
+            'environments' => ['production' => ['branch' => 'main', 'tag' => 'v*', 'via' => 'forge']],
+            'secrets' => ['FORGE_DEPLOY_URL'],
+            'policies' => ['tests-before-deploy'],
+        ]);
+
+        $this->assertStringContainsString('[production] deploys on tag', $this->errors($config(['push'])));
+        $this->assertSame('', $this->errors($config(['push', 'tag'])));
+    }
+
+    public function test_separate_stages_can_cover_the_triggers_together(): void
+    {
+        $this->assertSame('', $this->errors(Fixture::minimal([
+            'triggers' => ['push' => ['main'], 'tags' => ['v*'], 'pull_request' => true],
+            'stages' => [
+                'test' => ['on' => ['push'], 'steps' => ['pest']],
+                'release-test' => ['on' => ['tag'], 'steps' => ['pest']],
+            ],
+            'environments' => ['production' => ['branch' => 'main', 'tag' => 'v*', 'via' => 'forge']],
+            'secrets' => ['FORGE_DEPLOY_URL'],
+            'policies' => ['tests-before-deploy'],
+        ])));
     }
 
     public function test_approval_for_production(): void

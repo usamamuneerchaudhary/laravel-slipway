@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Usamamuneerchaudhary\Slipway\Tests\Unit\Drivers;
 
 use PHPUnit\Framework\TestCase;
+use Symfony\Component\Yaml\Yaml;
 use Usamamuneerchaudhary\Slipway\Config\ConfigException;
 use Usamamuneerchaudhary\Slipway\Tests\Support\Fixture;
 
@@ -264,5 +265,42 @@ final class CircleCiDriverTest extends TestCase
 
         $this->assertStringContainsString('{{ checksum "bun.lockb" }}', $yaml);
         $this->assertDoesNotMatchRegularExpression('/checksum "bun\.lock"/', $yaml);
+    }
+
+    /** CircleCI 2.1 reads "<<" as the start of a parameter, and refuses the file when it is not one. */
+    public function test_a_shift_or_heredoc_is_escaped_and_reaches_the_shell_unchanged(): void
+    {
+        $command = "cat <<'EOF'\nhello\nEOF\necho $((1 << 2)) << pipeline.number >> <<parameters.x>>";
+        $yaml = $this->yaml(Fixture::minimal([
+            'drivers' => ['circleci' => true],
+            'env' => ['ARROWS' => 'a << b'],
+            'stages' => ['test' => [['run' => $command, 'name' => 'Say <<', 'env' => ['MORE' => '<<']], ['run' => 'cat \<<EOF', 'name' => 'Escaped by hand']]],
+        ]));
+
+        $this->assertSame([], $this->unescaped($yaml));
+        $job = Yaml::parse($yaml)['jobs']['test'];
+        $steps = array_column($job['steps'], 'run');
+        $run = $steps[array_search('Say \<<', array_column($steps, 'name'), true)];
+
+        $this->assertStringEndsWith($command . "\n", str_replace('\<<', '<<', $run['command']));
+        $this->assertStringContainsString('<< pipeline.number >> <<parameters.x>>', $run['command']);
+        $this->assertSame('\<<', $run['environment']['MORE']);
+        $this->assertSame('a \<< b', $job['environment']['ARROWS']);
+        $this->assertStringContainsString("cat \\<<EOF", $yaml);
+        $this->assertStringNotContainsString('\\\\<<', $yaml);
+    }
+
+    public function test_generated_scripts_leave_nothing_for_circleci_to_misread(): void
+    {
+        $yaml = $this->yaml();
+
+        $this->assertStringContainsString("\\<<'SLIPWAY_REMOTE_EOF'", $yaml);
+        $this->assertSame([], $this->unescaped($yaml));
+    }
+
+    /** @return list<string> Lines with a "<<" that is neither escaped nor a parameter. */
+    private function unescaped(string $yaml): array
+    {
+        return array_values(preg_grep('/(?<!\\\\)<<(?!\s*(?:parameters|pipeline)\.[\w.-]+\s*>>)/', explode("\n", $yaml)) ?: []);
     }
 }

@@ -68,6 +68,8 @@ final class ScanCommand extends Command
         $this->line('  <fg=gray>' . $this->describeScope($root, $isChanged, $base) . '</>');
         $this->newLine();
 
+        $this->renderUnscanned($scanner->unscannedFiles());
+
         if ($findings === []) {
             $this->line("  <bg=green;fg=black;options=bold> PASS </> No credentials found. <fg=gray>{$summary}.</>");
             $this->newLine();
@@ -91,6 +93,24 @@ final class ScanCommand extends Command
         $this->newLine();
 
         return self::FAILURE;
+    }
+
+    /** @param array<string,string> $files */
+    private function renderUnscanned(array $files): void
+    {
+        if ($files === []) {
+            return;
+        }
+
+        $count = count($files);
+        $this->line("  <fg=yellow;options=bold>!</> {$count} " . ($count === 1 ? 'file' : 'files') . ' not scanned');
+
+        foreach (array_slice($files, 0, 10, true) as $file => $reason) {
+            $this->line("      {$file} <fg=gray>({$reason})</>");
+        }
+
+        $count > 10 && $this->line('      <fg=gray>and ' . ($count - 10) . ' more</>');
+        $this->newLine();
     }
 
     /** @param list<Finding> $findings */

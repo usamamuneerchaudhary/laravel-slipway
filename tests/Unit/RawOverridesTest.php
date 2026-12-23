@@ -128,4 +128,36 @@ final class RawOverridesTest extends TestCase
 
         $this->assertStringContainsString('pipelines.custom.nightly.0 (Nightly): a step needs a non-empty "script".', $errors);
     }
+
+    public function test_policies_report_the_overrides_they_cannot_see(): void
+    {
+        $overrides = ['policies' => ['tests-before-deploy']];
+
+        foreach ([
+            'github' => [['jobs' => ['test' => ['if' => 'false', 'timeout-minutes' => 5]]], 'jobs.test.if'],
+            'gitlab' => [['test' => ['allow_failure' => true, 'retry' => 1]], 'test.allow_failure'],
+            'bitbucket' => [['pipelines' => ['custom' => ['nightly' => [['step' => ['name' => 'N', 'script' => ['true']]]]]]], 'pipelines.custom'],
+            'circleci' => [['jobs' => ['test' => ['steps+' => ['checkout'], 'steps' => [['run' => 'true']], 'resource_class' => 'large']]], 'jobs.test.steps'],
+        ] as $driver => [$raw, $path]) {
+            $this->assertContains(
+                "drivers.{$driver}.raw changes {$path}. Policies check the generated pipeline before raw is merged, so they do not see this.",
+                $this->compile($driver, ['raw' => $raw], $overrides)->warnings,
+            );
+        }
+    }
+
+    public function test_a_removed_job_is_reported_as_well(): void
+    {
+        $result = $this->compile('github', ['raw' => ['jobs' => ['quality-pint' => null, 'test' => ['needs' => null]]]], ['policies' => ['tests-before-deploy']]);
+
+        $this->assertStringContainsString('raw changes jobs.quality-pint, jobs.test.needs.', implode("\n", $result->warnings));
+    }
+
+    public function test_harmless_overrides_and_pipelines_without_policies_give_no_such_warning(): void
+    {
+        $harmless = ['raw' => ['permissions' => ['contents' => 'read'], 'jobs' => ['test' => ['steps+' => [['run' => 'true']], 'timeout-minutes' => 5]]]];
+        $this->assertSame([], $this->compile('github', $harmless, ['policies' => ['tests-before-deploy']])->warnings);
+
+        $this->assertSame([], $this->compile('github', ['raw' => ['jobs' => ['test' => ['if' => 'false']]]])->warnings);
+    }
 }

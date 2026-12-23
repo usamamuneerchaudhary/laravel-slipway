@@ -115,6 +115,8 @@ SH;
             'workflows' => [$this->workflowName($pipeline) => $workflow],
         ];
 
+        $this->assertRequirementsRun($pipeline);
+
         foreach ($pipeline->jobs as $job) {
             if ($job->fullHistory) {
                 $this->diagnose('CircleCI: diff_only steps check every file on CircleCI, which does not tell a job the pull request\'s target branch.');
@@ -126,6 +128,42 @@ SH;
         $this->lint($doc, array_keys($jobs), is_array($raw) ? $raw : []);
 
         return Yaml::dump($doc);
+    }
+
+    /**
+     * CircleCI ignores a required job that a filter keeps out of the run, but when every required job
+     * is filtered out it does not run the job either.
+     *
+     * @throws RenderException
+     */
+    private function assertRequirementsRun(Pipeline $pipeline): void
+    {
+        $errors = [];
+        foreach ($pipeline->jobs as $job) {
+            if ($job->needs === [] || $job->gate) {
+                continue;
+            }
+
+            $alone = array_filter($job->runs(), static function (array $run) use ($job, $pipeline): bool {
+                foreach ($job->needs as $id) {
+                    if ($pipeline->job($id)->takesPartIn($run)) {
+                        return false;
+                    }
+                }
+
+                return true;
+            });
+
+            if ($alone !== []) {
+                $errors[] = "job [{$job->id}] only follows [" . implode(', ', $job->needs) . '], which does not run on '
+                    . implode(', ', array_values(array_unique(array_column($alone, 'event'))))
+                    . '. CircleCI would never run it there. Put a stage that runs on every event first, or set "guard" => true.';
+            }
+        }
+
+        if ($errors !== []) {
+            throw new RenderException($errors);
+        }
     }
 
     /**
@@ -250,7 +288,7 @@ SH;
         $docker = [['image' => $hasPhp ? str_replace('{php}', (string) $php, $o['image']) : $o['shell_image']]];
         foreach ($job->services as $service) {
             $definition = ['image' => $service->image];
-            $service->env !== [] && $definition['environment'] = $service->env;
+            $service->env !== [] && $definition['environment'] = array_map($this->escape(...), $service->env);
             $docker[] = $definition;
         }
         $out['docker'] = $docker;
@@ -264,7 +302,7 @@ SH;
         if ($job->isSharded()) {
             $env = ['SLIPWAY_SHARD_TOTAL' => (string) $job->shards] + $env;
         }
-        $env !== [] && $out['environment'] = $env;
+        $env !== [] && $out['environment'] = array_map($this->escape(...), $env);
 
         $steps = [];
 
@@ -333,11 +371,20 @@ SH;
      */
     private function run(string $name, string $command, string $timeout, array $env = [], ?string $when = null): array
     {
-        $run = ['name' => $name, 'command' => $command, 'no_output_timeout' => $timeout];
-        $env !== [] && $run['environment'] = $env;
+        $run = ['name' => $this->escape($name), 'command' => $this->escape($command), 'no_output_timeout' => $timeout];
+        $env !== [] && $run['environment'] = array_map($this->escape(...), $env);
         $when !== null && $run['when'] = $when;
 
         return ['run' => $run];
+    }
+
+    /**
+     * Config 2.1 reads "<<" as the start of a parameter and rejects the file when it is a heredoc. CircleCI
+     * turns "\<<" back into "<<" before the shell sees it. Real parameters stay as they are.
+     */
+    private function escape(string $text): string
+    {
+        return (string) preg_replace('/(?<!\\\\)<<(?!\s*(?:parameters|pipeline)\.[\w.-]+\s*>>)/', '\\\\<<', $text);
     }
 
     /** Each CircleCI step is its own shell, so the SLIPWAY_* variables are defined where they are used. */

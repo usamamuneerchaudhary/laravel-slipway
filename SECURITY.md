@@ -15,7 +15,7 @@ advisory unless they prefer otherwise.
 
 ## Supported versions
 
-Only the latest released minor version receives security fixes while the project is pre-1.0.
+Only the latest released minor version receives security fixes.
 
 ## What counts as a vulnerability
 
@@ -27,7 +27,10 @@ broader token permissions, or disabled host-key checking); path traversal when w
 
 * Secrets are referenced by name; the scanner's findings never include the matched text.
 * Values interpolated into shell (hosts, users, paths, URL paths, commands) are validated or quoted.
-* The GitHub driver rejects `${{ }}` expressions inside `run` scripts, uses least-privilege `permissions`, and sets
-  `persist-credentials: false`.
-* SSH deploys use `StrictHostKeyChecking=yes` against a host-key secret.
+* The GitHub driver never leaves a `${{ }}` expression inside a `run` script. Values that GitHub or an admin sets are
+  moved into `env`; secrets and values a pull request controls are rejected. It uses least-privilege `permissions` and
+  sets `persist-credentials: false`.
+* Secrets read through `env` or `raw` must be declared like any other. Policies check the generated pipeline before
+  `raw` is merged, and warn when `raw` changes something they check.
+* SSH deploys use `StrictHostKeyChecking=yes` against a host-key secret, and never write to `~/.ssh` on the runner.
 * File writes refuse absolute paths and `..` segments.

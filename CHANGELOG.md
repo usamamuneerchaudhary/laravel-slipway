@@ -3,6 +3,51 @@
 All notable changes are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and the project follows [Semantic Versioning](https://semver.org/).
 
+## [1.12] - 2026-12-23
+
+Run `slipway:compile` once after upgrading and commit the result. SSH deploys change on every provider, GitHub deploy
+jobs gain a first step, and pipelines with a stage limited by `on` get different job dependencies. Some configurations
+that compiled before are now refused, because what they relied on did not hold:
+
+- `tests-before-deploy` and `audit-before-production` no longer accept a check that does not run when the deploy runs.
+- A secret read in an `env` map or a `raw` override has to be listed under `secrets`.
+- `slipway:scan` finds more, so it may fail on files that passed before.
+
+### Security
+
+- `tests-before-deploy` and `audit-before-production` counted a stage that `on` keeps out of the deploy's run, such as
+  tests that only run on pull requests. They now need a check in every run that deploys.
+- `slipway:scan --changed` passed when git could not read the repository, for example because of its "dubious ownership"
+  check in a container. It now fails and shows what git said.
+- `slipway:scan --changed` reads the staged content too. A credential that was staged and then edited out of the working
+  copy would still have been committed.
+- `slipway:scan` names the text files it did not read, because they are over 1 MB or not readable.
+- GitHub compares names in an `if` without looking at case, so with `push` on every branch a branch called `Main` could
+  deploy what belongs to `main`. The first step of a GitHub deploy job now compares the branch or tag exactly.
+- `declared-secrets` sees secrets read through `${{ secrets.NAME }}` in `env` and `raw`. Expressions that read secrets
+  without naming them, such as `toJSON(secrets)`, are rejected in `env` and reported in `raw`.
+- With policies configured, compiling warns when `raw` changes something they check, such as the `needs` or `if` of a job.
+- SSH deploys keep the key and the host keys in a temporary directory. They used to replace `~/.ssh/known_hosts`, which
+  outlives the job on a self-hosted runner. A later step of your own that relied on that file has to write it itself.
+
+### Added
+
+- `slipway:run`, `slipway:checks` and `slipway:doctor` are registered. They were in 1.11 but could not be called.
+  `slipway:run` leaves the `APP_KEY` in your `.env` and your dev dependencies alone, passes the job's `env`, and stops at
+  the first failing line. `slipway:doctor` no longer calls a name missing when `gh` could not list the names.
+- `slipway:scan` finds copies of env files (`.env.backup`, `.env.prod`), a Laravel `APP_KEY`, an AWS secret access key and
+  a password in a connection URL. Templates, encrypted env files, test keys and local hosts are left alone.
+
+### Fixed
+
+- A stage limited by `on` no longer stops the stages and deploys after it. On GitHub they were skipped, and on CircleCI
+  they did not start, in every run the limited stage was not part of. They now also wait for the stage before it.
+- An environment with `after` and its own `branch` or `tag` waits for the CI stages itself, and compiling says so.
+- `<<` in a CircleCI command, such as the heredocs of an SSH deploy, is escaped. CircleCI rejected the whole file.
+- A `${{ }}` value in single quotes of a GitHub `run` command reached the command as the name of a variable. In a heredoc
+  with a quoted delimiter, where nothing expands, compiling fails and says why.
+- `secrets` and `tools` of the `command` deployer give a configuration error when they are not a list.
+
 ## [1.11] - 2026-12-18
 
 Run `slipway:compile` once after upgrading and commit the result. Built-in tool result caches are on by default, so
