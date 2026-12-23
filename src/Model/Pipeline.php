@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Usamamuneerchaudhary\Slipway\Model;
 
 use InvalidArgumentException;
+use Usamamuneerchaudhary\Slipway\Support\SecretReferences;
 
 /**
  * The provider-neutral pipeline. Everything a driver needs to render YAML.
@@ -16,6 +17,7 @@ final class Pipeline
      * @param array<string,Environment> $environments
      * @param list<string>            $declaredSecrets    Secret names the project declares (names only, never values).
      * @param array<string,mixed>     $notifications
+     * @param list<string>            $rawSecrets         Secret names that the `raw` overrides of the enabled drivers read.
      */
     public function __construct(
         public readonly string $name,
@@ -26,6 +28,7 @@ final class Pipeline
         public readonly bool $cancelSuperseded = true,
         public readonly array $notifications = [],
         public readonly ?TiaBaseline $tia = null,
+        public readonly array $rawSecrets = [],
     ) {
     }
 
@@ -130,12 +133,13 @@ final class Pipeline
         return array_values($used);
     }
 
-    /** @return list<string> Every secret name referenced by any step. */
+    /** @return list<string> Every secret name referenced by any step, `env` map or `raw` override. */
     public function referencedSecrets(): array
     {
-        $names = [];
+        $names = array_fill_keys($this->rawSecrets, true);
         foreach ($this->jobs as $job) {
-            foreach ($job->secretNames() as $name) {
+            $env = [$job->env, ...array_map(static fn (Step $step): array => $step->env, $job->steps)];
+            foreach ([...$job->secretNames(), ...SecretReferences::names($env)] as $name) {
                 $names[$name] = true;
             }
         }

@@ -23,6 +23,7 @@ use Usamamuneerchaudhary\Slipway\Model\Triggers;
 use Usamamuneerchaudhary\Slipway\Steps\BuildArtifact;
 use Usamamuneerchaudhary\Slipway\Support\NotificationScript;
 use Usamamuneerchaudhary\Slipway\Support\Registry;
+use Usamamuneerchaudhary\Slipway\Support\SecretReferences;
 use Usamamuneerchaudhary\Slipway\Support\ServiceCatalog;
 
 /**
@@ -141,6 +142,7 @@ final class PipelineBuilder
             cancelSuperseded: $config['concurrency']['cancel_superseded'],
             notifications: $config['notifications'],
             tia: $tia,
+            rawSecrets: $this->rawSecrets($config['drivers']),
         );
     }
 
@@ -806,6 +808,27 @@ final class PipelineBuilder
                 }
             }
         }
+    }
+
+    /**
+     * @param  array<string,array<string,mixed>>  $drivers
+     * @return list<string>
+     */
+    private function rawSecrets(array $drivers): array
+    {
+        $names = [];
+        foreach ($drivers as $driver => $driverConfig) {
+            if (! $driverConfig['enabled']) {
+                continue;
+            }
+
+            array_push($names, ...SecretReferences::names($driverConfig['raw']));
+            foreach (SecretReferences::unnamed($driverConfig['raw']) as $expression) {
+                $this->warn("drivers.{$driver}.raw: \"\${{ {$expression} }}\" reads secrets without naming them, so Slipway cannot check them against the \"secrets\" list.");
+            }
+        }
+
+        return array_values(array_unique($names));
     }
 
     /** @param array<string,mixed> $config */
