@@ -50,6 +50,46 @@ final class LocalStagePlanTest extends TestCase
         $this->assertNotEmpty(array_filter($build->skips, static fn (string $s): bool => str_contains($s, 'artifact steps')));
     }
 
+    public function test_it_never_replaces_the_app_key_of_the_local_env_file(): void
+    {
+        $plan = LocalStagePlan::for(Fixture::compile(Fixture::minimal())->pipeline, 'test');
+
+        $commands = implode("\n", array_column($plan->commands, 'command'));
+        $this->assertStringContainsString('vendor/bin/pest', $commands);
+        $this->assertStringNotContainsString('key:generate', $commands);
+        $this->assertStringContainsString('replace the APP_KEY in your .env', implode("\n", $plan->skips));
+    }
+
+    public function test_it_never_removes_local_dev_dependencies(): void
+    {
+        $plan = LocalStagePlan::for(Fixture::compile(Fixture::minimal(['stages' => ['build' => ['build-artifact']]]))->pipeline, 'build');
+
+        $this->assertSame([], $plan->commands);
+        $this->assertStringContainsString('without dev dependencies', implode("\n", $plan->skips));
+    }
+
+    public function test_commands_get_the_environment_of_their_job_and_step(): void
+    {
+        $plan = LocalStagePlan::for(Fixture::compile(Fixture::minimal([
+            'env' => ['DB_DATABASE' => 'app_testing', 'REMOTE' => '${{ github.actor }}'],
+            'stages' => ['test' => ['env' => ['QUEUE_CONNECTION' => 'sync'], 'steps' => ['pest', ['run' => 'echo hi', 'env' => ['DB_DATABASE' => 'other']]]]],
+        ]))->pipeline, 'test');
+
+        $env = array_column($plan->commands, 'env', 'name');
+        $this->assertSame(['DB_DATABASE' => 'app_testing', 'QUEUE_CONNECTION' => 'sync', 'APP_ENV' => 'testing'], $env['Run tests (Pest)']);
+        $this->assertSame('other', $env['echo hi']['DB_DATABASE']);
+    }
+
+    public function test_it_skips_steps_with_expressions_only_github_can_evaluate(): void
+    {
+        $plan = LocalStagePlan::for(Fixture::compile(Fixture::minimal([
+            'stages' => ['quality' => ['pint', ['name' => 'Show', 'run' => 'echo ${{ github.sha }}']]],
+        ]))->pipeline, 'quality');
+
+        $this->assertNotContains('Show', array_column($plan->commands, 'name'));
+        $this->assertStringContainsString('Skipped step [Show] in [quality]: it uses a ${{ }} expression', implode("\n", $plan->skips));
+    }
+
     public function test_a_matrix_job_runs_once_with_a_note(): void
     {
         $pipeline = Fixture::compile(Fixture::minimal([

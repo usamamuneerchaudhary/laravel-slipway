@@ -36,6 +36,22 @@ final class GitHubDoctorTest extends TestCase
         $this->assertStringNotContainsString(self::VALUE, $text);
     }
 
+    public function test_a_list_gh_cannot_read_is_not_reported_as_missing_names(): void
+    {
+        $doctor = new GitHubDoctor(static fn (array $args): array => match ($args[0]) {
+            'repo' => ['exit' => 0, 'stdout' => 'acme/app', 'stderr' => ''],
+            'secret' => ['exit' => 1, 'stdout' => '', 'stderr' => 'HTTP 403'],
+            default => ['exit' => 0, 'stdout' => "staging\nproduction", 'stderr' => ''],
+        });
+
+        $report = $doctor->diagnose(Fixture::compile(Fixture::full(['drivers' => ['github' => true]]))->pipeline);
+        $text = implode("\n", $report['lines']);
+
+        $this->assertFalse($report['ok']);
+        $this->assertStringContainsString('gh could not list the repository secrets', $text);
+        $this->assertStringNotContainsString('is missing', $text);
+    }
+
     public function test_it_fails_when_gh_is_missing_or_unauthenticated(): void
     {
         $pipeline = Fixture::compile(Fixture::minimal())->pipeline;

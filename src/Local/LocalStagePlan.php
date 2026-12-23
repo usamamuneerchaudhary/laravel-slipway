@@ -9,9 +9,10 @@ use Usamamuneerchaudhary\Slipway\Model\Pipeline;
 use Usamamuneerchaudhary\Slipway\Model\StepType;
 
 /**
- * The commands in one stage that can run on this machine: no services, deploys, artifacts, or secrets.
+ * The commands in one stage that can run on this machine: no services, deploys, artifacts, or secrets,
+ * and nothing that would change the developer's own .env or remove their dev dependencies.
  *
- * @phpstan-type PlannedCommand array{job: string, name: string, command: string, timeout: int}
+ * @phpstan-type PlannedCommand array{job: string, name: string, command: string, timeout: int, env: array<string,string>}
  */
 final class LocalStagePlan
 {
@@ -58,6 +59,12 @@ final class LocalStagePlan
                 continue;
             }
 
+            if ($job->artifactPaths !== []) {
+                $skips[] = "Skipped job [{$job->id}]: artifact steps only run in CI, and it installs Composer packages without dev dependencies.";
+
+                continue;
+            }
+
             if ($job->isMatrix()) {
                 $notes[] = "Job [{$job->id}] is a PHP matrix in CI. This local run uses the PHP on PATH once.";
             }
@@ -90,11 +97,24 @@ final class LocalStagePlan
                     continue;
                 }
 
+                if (str_contains($step->run, 'key:generate')) {
+                    $skips[] = "Skipped step [{$step->name}] in [{$job->id}]: it would replace the APP_KEY in your .env.";
+
+                    continue;
+                }
+
+                if (str_contains($step->run, '${{')) {
+                    $skips[] = "Skipped step [{$step->name}] in [{$job->id}]: it uses a \${{ }} expression, which only GitHub Actions evaluates.";
+
+                    continue;
+                }
+
                 $commands[] = [
                     'job' => $job->id,
                     'name' => $step->name,
                     'command' => $step->run,
                     'timeout' => $job->timeoutMinutes * 60,
+                    'env' => array_filter(array_merge($job->env, $step->env), static fn (string $value): bool => ! str_contains($value, '${{')),
                 ];
                 $ran++;
             }

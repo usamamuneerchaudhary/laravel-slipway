@@ -66,8 +66,9 @@ final class RunCommand extends SlipwayCommand
             $this->line('$ ' . $command['command']);
 
             // A sharded job runs whole locally: shard 1 of 1.
-            $env = ['SLIPWAY_SHARD' => '1', 'SLIPWAY_SHARD_TOTAL' => '1'];
-            $process = Process::fromShellCommandline($command['command'], $located['root'], $env, null, $command['timeout']);
+            $env = ['SLIPWAY_SHARD' => '1', 'SLIPWAY_SHARD_TOTAL' => '1'] + $command['env'];
+            // Stop at the first failing line, as the providers do.
+            $process = Process::fromShellCommandline("set -e\n" . $command['command'], $located['root'], $env, null, $command['timeout']);
             $process->run(function (string $type, string $buffer): void {
                 $this->output->write($buffer);
             });
