@@ -48,6 +48,9 @@ final class SecretScanner
 
     private int $filesScanned = 0;
 
+    /** What git printed when the last command failed. */
+    private string $gitError = '';
+
     /** @param list<string> $ignorePrefixes Relative path prefixes excluded from file scans. */
     public function __construct(private readonly array $ignorePrefixes = [])
     {
@@ -197,7 +200,7 @@ final class SecretScanner
      * pre-commit hooks and pull request checks, where a full scan of a large repository is wasteful.
      *
      * @return list<Finding>
-     * @throws RuntimeException When $root is not a git work tree, git is unavailable, or $base is not a valid ref.
+     * @throws RuntimeException When $root is not a git work tree, git is unavailable or cannot read it, or $base is not a valid ref.
      */
     public function scanChanged(string $root, ?string $base = null): array
     {
@@ -220,8 +223,15 @@ final class SecretScanner
         }
 
         if ($tracked === null) {
-            // No commits yet: every non-ignored file is "new".
-            return $this->scanFiles($root, $this->repositoryFiles($root) ?? []);
+            // Either there are no commits yet, and every non-ignored file is "new", or git cannot read
+            // the repository at all. The second must not look like a clean scan.
+            $files = $this->repositoryFiles($root);
+
+            if ($files === null) {
+                throw new RuntimeException('git could not read this repository, so nothing was scanned.' . ($this->gitError !== '' ? ' ' . $this->gitError : ''));
+            }
+
+            return $this->scanFiles($root, $files);
         }
 
         $untracked = $this->git($root, ['ls-files', '-z', '--others', '--exclude-standard']);
@@ -267,11 +277,17 @@ final class SecretScanner
         }
 
         $output = (string) stream_get_contents($pipes[1]);
-        stream_get_contents($pipes[2]);
+        $error = (string) stream_get_contents($pipes[2]);
         fclose($pipes[1]);
         fclose($pipes[2]);
 
-        return proc_close($process) === 0 ? $output : null;
+        if (proc_close($process) !== 0) {
+            $this->gitError = trim(strtok($error, "\n") ?: '');
+
+            return null;
+        }
+
+        return $output;
     }
 
     /** @return list<string> */

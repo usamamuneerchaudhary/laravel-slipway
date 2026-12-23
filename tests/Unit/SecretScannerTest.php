@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Usamamuneerchaudhary\Slipway\Tests\Unit;
 
 use PHPUnit\Framework\TestCase;
+use RuntimeException;
 use Usamamuneerchaudhary\Slipway\Security\SecretScanner;
 use Usamamuneerchaudhary\Slipway\Tests\Support\Fixture;
 
@@ -275,6 +276,25 @@ final class SecretScannerTest extends TestCase
             } catch (\RuntimeException $exception) {
                 $this->assertNotSame('', $exception->getMessage());
             }
+        }
+    }
+
+    public function test_changed_scan_fails_when_git_cannot_read_the_repository(): void
+    {
+        $this->initGitRepository();
+        file_put_contents($this->dir . '/leak.txt', $this->samples()['GitHub token']);
+
+        // What git does in a container whose user does not own the checkout ("dubious ownership").
+        putenv('GIT_TEST_ASSUME_DIFFERENT_OWNER=1');
+
+        try {
+            (new SecretScanner())->scanChanged($this->dir);
+            $this->fail('Expected the scan to fail instead of passing without reading a file.');
+        } catch (RuntimeException $exception) {
+            $this->assertStringContainsString('git could not read this repository', $exception->getMessage());
+            $this->assertStringContainsString('dubious ownership', $exception->getMessage());
+        } finally {
+            putenv('GIT_TEST_ASSUME_DIFFERENT_OWNER');
         }
     }
 
